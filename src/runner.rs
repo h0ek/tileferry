@@ -1,0 +1,614 @@
+use crate::compositor::{self, Session, Target};
+use crate::config::{
+    Config, GameProfile, OutputResolution, ResolutionMode, atomic_write, cache_dir,
+    parse_custom_template,
+};
+use crate::{diagnostics, gamescope};
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const ACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaunchRequest {
+    appid: u32,
+    pub target: Option<Target>,
+    created_at: u64,
+    nonce: String,
+    session: Session,
+    state: LaunchState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LaunchState {
+    Pending,
+    Confirmed,
+    #[serde(rename = "Direct")]
+    Passthrough,
+    WrapperStarted,
+    Finished,
+    Failed(String),
+}
+
+static REQUEST_ID: AtomicU64 = AtomicU64::new(0);
+
+fn request_dir() -> io::Result<PathBuf> {
+    let base = match env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        Some(dir)
+            if dir.is_absolute()
+                && fs::metadata(&dir)
+                    .is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o077 == 0) =>
+        {
+            dir.join("tileferry")
+        }
+        _ => cache_dir()?,
+    };
+    let dir = base.join("launch");
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+fn lock_request(path: &Path) -> io::Result<fs::File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path.with_extension("lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn request_path(session: &Session, appid: u32) -> io::Result<PathBuf> {
+    Ok(request_dir()?.join(format!("{}-{appid}.json", session.key())))
+}
+
+fn read_request(path: &Path) -> io::Result<Option<LaunchRequest>> {
+    match fs::read(path) {
+        Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn valid_request(request: &LaunchRequest, appid: u32, session: &Session) -> bool {
+    let now = now_secs();
+    request.appid == appid
+        && request.session == *session
+        && request.state == LaunchState::Pending
+        && request.created_at <= now
+        && now - request.created_at < ACK_TIMEOUT.as_secs()
+}
+
+impl LaunchRequest {
+    pub fn write(appid: u32, session: Session) -> io::Result<Self> {
+        let target = match session.focused_target() {
+            Ok(target) => Some(target),
+            Err(error) => {
+                diagnostics::log(appid, &format!("Cannot capture focused target: {error}"));
+                None
+            }
+        };
+        let request = Self {
+            appid,
+            target,
+            session,
+            created_at: now_secs(),
+            nonce: format!(
+                "{}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos(),
+                REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+            ),
+            state: LaunchState::Pending,
+        };
+        let path = request_path(&request.session, appid)?;
+        let _lock = lock_request(&path)?;
+        if read_request(&path)?.is_some_and(|last| valid_request(&last, appid, &request.session)) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "A Steam request for this game is already pending",
+            ));
+        }
+        request.save(&path)?;
+        Ok(request)
+    }
+
+    fn save(&self, path: &Path) -> io::Result<()> {
+        atomic_write(path, &serde_json::to_vec(self)?)
+    }
+
+    pub fn status(&self) -> io::Result<Option<LaunchState>> {
+        let path = request_path(&self.session, self.appid)?;
+        Ok(read_request(&path)?
+            .filter(|request| request.nonce == self.nonce)
+            .map(|request| request.state))
+    }
+
+    fn claim(appid: u32, session: &Session) -> io::Result<Option<Self>> {
+        let path = request_path(session, appid)?;
+        let _lock = lock_request(&path)?;
+        if let Some(mut request) = read_request(&path)?
+            && valid_request(&request, appid, session)
+        {
+            request.state = LaunchState::Confirmed;
+            request.save(&path)?;
+            Ok(Some(request))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn cancel_if_pending(&self, reason: &str) -> io::Result<bool> {
+        let path = request_path(&self.session, self.appid)?;
+        let _lock = lock_request(&path)?;
+        if let Some(mut current) = read_request(&path)?
+            && current.nonce == self.nonce
+            && current.state == LaunchState::Pending
+        {
+            current.state = LaunchState::Failed(reason.to_owned());
+            current.save(&path)?;
+            diagnostics::log(self.appid, reason);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn report(&self, state: LaunchState) {
+        let result = (|| {
+            let path = request_path(&self.session, self.appid)?;
+            let _lock = lock_request(&path)?;
+            if let Some(mut current) = read_request(&path)?
+                && current.nonce == self.nonce
+            {
+                current.state = state;
+                current.save(&path)?;
+            }
+            Ok::<_, io::Error>(())
+        })();
+        if let Err(error) = result {
+            diagnostics::log(self.appid, &format!("Cannot report helper status: {error}"));
+        }
+    }
+}
+
+pub fn steam_appid() -> Option<u32> {
+    ["SteamAppId", "SteamGameId", "STEAMAPPID"]
+        .into_iter()
+        .filter_map(|key| env::var(key).ok())
+        .find_map(|value| value.parse::<u32>().ok().filter(|appid| *appid > 0))
+}
+
+pub fn run_profile(appid: u32, original: Vec<OsString>) -> io::Result<i32> {
+    let Some(session) = compositor::active() else {
+        diagnostics::log(
+            appid,
+            "No supported IPC session; running the Steam command directly",
+        );
+        let mut command = original_command(&original)?;
+        diagnostics::record_command(appid, &command);
+        return exec_steam(&mut command)
+            .inspect_err(|error| diagnostics::log(appid, &error.to_string()));
+    };
+    let request = match LaunchRequest::claim(appid, &session) {
+        Ok(request) => request,
+        Err(error) => {
+            diagnostics::log(appid, &format!("Cannot claim launch target: {error}"));
+            None
+        }
+    };
+    diagnostics::log(
+        appid,
+        if request.is_some() {
+            "Helper confirmed the Steam request"
+        } else {
+            "Helper started without a pending request for this IPC session"
+        },
+    );
+
+    let result = launch(appid, &session, request.as_ref(), original);
+    if let Err(error) = &result {
+        diagnostics::log(appid, &error.to_string());
+        if let Some(request) = &request {
+            request.report(LaunchState::Failed(error.to_string()));
+        }
+    }
+    result
+}
+
+fn launch(
+    appid: u32,
+    session: &Session,
+    request: Option<&LaunchRequest>,
+    original: Vec<OsString>,
+) -> io::Result<i32> {
+    let profile = match Config::load() {
+        Ok(config) => config.profile_for(appid),
+        Err(error) => {
+            diagnostics::log(
+                appid,
+                &format!("Cannot load profile: {error}; using Steam command"),
+            );
+            GameProfile::default()
+        }
+    };
+    if profile.passes_through() {
+        if let Some(request) = request {
+            request.report(LaunchState::Passthrough);
+        }
+        let mut command = original_command(&original)?;
+        diagnostics::record_command(appid, &command);
+        return exec_steam(&mut command);
+    }
+
+    let target = request.and_then(|request| request.target.as_ref());
+    let mut command = profile_command(&profile, original, || match request {
+        Some(_) => Ok(target.and_then(|target| target.size)),
+        None => Ok(session.focused_target()?.size),
+    })?;
+    let wrapper = profile.profile.label();
+    diagnostics::record_command(appid, &command);
+    let mut child = command
+        .spawn()
+        .map_err(|error| io::Error::other(format!("Cannot execute {wrapper}: {error}")))?;
+    if let Some(request) = request {
+        request.report(LaunchState::WrapperStarted);
+    }
+    diagnostics::log(appid, &format!("{wrapper} process started"));
+
+    let status = if let Some(target) = target
+        && let Some(workspace) = &target.workspace
+    {
+        match move_child_window(&mut child, session, target, workspace) {
+            Ok(None) => {
+                diagnostics::log(appid, "Wrapper window placed on the captured workspace");
+                child.wait()?
+            }
+            Ok(Some(status)) => {
+                diagnostics::log(
+                    appid,
+                    "Window move skipped: wrapper exited before a window could be matched",
+                );
+                status
+            }
+            Err(error) => {
+                diagnostics::log(appid, &format!("Window move skipped: {error}"));
+                child.wait()?
+            }
+        }
+    } else {
+        diagnostics::log(
+            appid,
+            "Window move skipped: no workspace was captured for this launch",
+        );
+        child.wait()?
+    };
+
+    if status.success() {
+        if let Some(request) = request {
+            request.report(LaunchState::Finished);
+        }
+    } else {
+        let reason =
+            format!("{wrapper} exited with {status}. Check Gamescope or Steam output for details.");
+        diagnostics::log(appid, &reason);
+        if let Some(request) = request {
+            request.report(LaunchState::Failed(reason));
+        }
+    }
+    Ok(status.code().unwrap_or(1))
+}
+
+fn preview_placeholder() -> &'static OsStr {
+    // Custom templates are UTF-8, so literal arguments cannot match this preview marker.
+    OsStr::from_bytes(b"\xff")
+}
+
+pub fn command_preview(profile: &GameProfile) -> io::Result<String> {
+    if profile.passes_through() {
+        return Ok("%command%".into());
+    }
+    let session = compositor::active().ok_or_else(|| {
+        io::Error::other(
+            "Sway or Hyprland IPC is unavailable. The helper will pass through Steam’s command.",
+        )
+    })?;
+    let command = profile_command(profile, vec![preview_placeholder().into()], || {
+        Ok(session.focused_target()?.size)
+    })?;
+    format_command(&command, true)
+}
+
+pub(crate) fn format_command(command: &Command, preview: bool) -> io::Result<String> {
+    std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|arg| {
+            if preview && arg == preview_placeholder() {
+                return Ok("%command%".into());
+            }
+            let arg = arg.to_str().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Command contains non-UTF-8 arguments",
+                )
+            })?;
+            if preview && arg.contains("%command%") {
+                return Err(io::Error::other(
+                    "A literal %command% cannot be copied to Steam Launch Options. Use the TileFerry helper.",
+                ));
+            }
+            Ok(shlex::try_quote(arg)
+                .map_err(io::Error::other)?
+                .into_owned())
+        })
+        .collect::<io::Result<Vec<String>>>()
+        .map(|words| words.join(" "))
+}
+
+fn profile_command(
+    profile: &GameProfile,
+    original: Vec<OsString>,
+    monitor: impl FnOnce() -> io::Result<Option<(u32, u32)>>,
+) -> io::Result<Command> {
+    profile.validate()?;
+
+    let needs_monitor = profile.uses_game_resolution()
+        && profile.resolution == ResolutionMode::ActiveMonitor
+        || profile.profile.uses_gamescope()
+            && profile.output_resolution == OutputResolution::ActiveMonitor;
+    let monitor_size = if needs_monitor {
+        let size = monitor()?;
+        Some(size.ok_or_else(|| {
+            io::Error::other(
+                "Physical monitor resolution unavailable. Select a custom resolution or Default.",
+            )
+        })?)
+    } else {
+        None
+    };
+    let game_size = if profile.uses_game_resolution() {
+        Some(match profile.resolution {
+            ResolutionMode::ActiveMonitor => monitor_size.unwrap(),
+            ResolutionMode::Custom => (profile.width.unwrap(), profile.height.unwrap()),
+        })
+    } else {
+        None
+    };
+
+    if profile.profile.uses_gamescope() {
+        let game_size = game_size.unwrap();
+        let output_size = match profile.output_resolution {
+            OutputResolution::MatchGame => game_size,
+            OutputResolution::ActiveMonitor => monitor_size.unwrap(),
+            OutputResolution::Custom => (
+                profile.output_width.unwrap(),
+                profile.output_height.unwrap(),
+            ),
+        };
+        gamescope::command(profile, original, game_size, output_size)
+    } else {
+        custom_command(profile, original, game_size)
+    }
+}
+
+fn original_command(original: &[OsString]) -> io::Result<Command> {
+    let (binary, args) = original
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing game command"))?;
+    let mut command = Command::new(binary);
+    command.args(args);
+    Ok(command)
+}
+
+pub fn run_original(original: Vec<OsString>) -> io::Result<i32> {
+    exec_steam(&mut original_command(&original)?)
+}
+
+fn exec_steam(command: &mut Command) -> io::Result<i32> {
+    Err(io::Error::other(format!(
+        "Cannot execute the Steam command: {}",
+        command.exec()
+    )))
+}
+
+fn custom_command(
+    profile: &GameProfile,
+    original: Vec<OsString>,
+    size: Option<(u32, u32)>,
+) -> io::Result<Command> {
+    let (mut tokens, index) = parse_custom_template(&profile.custom_template)?;
+    if let Some((width, height)) = size {
+        let width = width.to_string();
+        let height = height.to_string();
+        for token in &mut tokens {
+            *token = token
+                .replace("{width}", &width)
+                .replace("{height}", &height);
+        }
+    }
+    if index > 0 && !diagnostics::available(&tokens[0]) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "Custom executable is missing or not executable: {}",
+                tokens[0]
+            ),
+        ));
+    }
+    let mut argv: Vec<OsString> = tokens[..index].iter().map(OsString::from).collect();
+    argv.extend(original);
+    argv.extend(tokens[index + 1..].iter().map(OsString::from));
+    original_command(&argv)
+}
+
+fn move_child_window(
+    child: &mut Child,
+    session: &Session,
+    target: &Target,
+    workspace: &compositor::Workspace,
+) -> io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut candidate = None;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let current = session.window_for_pid(child.id())?;
+        if let Some(window) = &current
+            && candidate == current
+        {
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
+            }
+            session.move_window(window, child.id(), target, workspace)?;
+            return Ok(None);
+        }
+        candidate = current;
+        thread::sleep(Duration::from_millis(150));
+    }
+    Err(io::Error::other(
+        "no unique window matched the running wrapper PID",
+    ))
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn strip_separator(mut args: Vec<OsString>) -> Vec<OsString> {
+    if args
+        .first()
+        .is_some_and(|arg| arg.as_os_str() == OsStr::new("--"))
+    {
+        args.remove(0);
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(path: &str, inode: u64) -> Session {
+        serde_json::from_value(serde_json::json!({
+            "kind": "Sway", "socket": path, "device": 1, "inode": inode,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn request_rejects_future_and_foreign_sessions() {
+        let request = LaunchRequest {
+            appid: 1,
+            target: None,
+            created_at: now_secs(),
+            nonce: "nonce".to_string(),
+            session: session("/sway.sock", 1),
+            state: LaunchState::Pending,
+        };
+        assert!(valid_request(&request, 1, &session("/sway.sock", 1)));
+        assert!(!valid_request(&request, 1, &session("/sway-other.sock", 2)));
+        assert!(!valid_request(&request, 2, &session("/sway.sock", 1)));
+        assert!(!valid_request(
+            &LaunchRequest {
+                created_at: now_secs() + 60,
+                ..request
+            },
+            1,
+            &session("/sway.sock", 1)
+        ));
+    }
+
+    #[test]
+    fn request_serialization_roundtrip() {
+        let request = LaunchRequest {
+            appid: 42,
+            target: Some(Target {
+                monitor: "eDP-1".to_string(),
+                size: Some((2880, 1800)),
+                workspace: Some(compositor::Workspace {
+                    id: Some(1),
+                    address: None,
+                    name: "Gaming".to_string(),
+                }),
+            }),
+            created_at: now_secs(),
+            nonce: "unique".to_string(),
+            session: session("/sway.sock", 1),
+            state: LaunchState::Pending,
+        };
+        let restored: LaunchRequest =
+            serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+        assert!(valid_request(&restored, 42, &session("/sway.sock", 1)));
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use crate::config::ProfileMode;
+
+    #[test]
+    fn resolves_custom_arguments_without_requiring_a_session() {
+        let profile = GameProfile {
+            profile: ProfileMode::Custom,
+            resolution: ResolutionMode::Custom,
+            width: Some(1920),
+            height: Some(1080),
+            custom_template: "/bin/sh 'two words' {width} {command}".into(),
+            ..GameProfile::default()
+        };
+        let command = profile_command(&profile, vec![preview_placeholder().into()], || {
+            panic!("custom sizes must not query compositor IPC");
+        })
+        .unwrap();
+        assert_eq!(
+            format_command(&command, true).unwrap(),
+            "/bin/sh 'two words' 1920 %command%"
+        );
+    }
+
+    #[test]
+    fn custom_templates_without_size_placeholders_forward_steam_argv() {
+        let profile = GameProfile {
+            profile: ProfileMode::Custom,
+            custom_template: "{command} 'two words'".into(),
+            ..GameProfile::default()
+        };
+        let command = profile_command(&profile, vec!["/path with spaces/game".into()], || {
+            panic!("templates without size placeholders must not query compositor IPC");
+        })
+        .unwrap();
+        assert_eq!(command.get_program(), "/path with spaces/game");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["two words"]);
+    }
+
+    #[test]
+    fn bypass_ignores_gamescope_and_monitor() {
+        let profile = GameProfile {
+            profile: ProfileMode::Gamescope,
+            skip_gamescope: true,
+            ..GameProfile::default()
+        };
+        assert_eq!(command_preview(&profile).unwrap(), "%command%");
+    }
+}

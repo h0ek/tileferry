@@ -1,0 +1,8 @@
+/target/
+/tileferry
+/tileferry-run
+.env
+.env.*
+*.log
+*.log.*
+__pycache__/

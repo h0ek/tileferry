@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=TileFerry
+Comment=Steam game launcher for Sway and Hyprland
+Exec=tileferry
+TryExec=tileferry
+Icon=io.github.h0ek.TileFerry
+Terminal=false
+Categories=Game;
+StartupNotify=true
