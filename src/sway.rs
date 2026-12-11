@@ -62,6 +62,43 @@ fn query(session: &Session, kind: u32, payload: &str) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+pub(crate) fn outputs(session: &Session) -> io::Result<Vec<crate::compositor::OutputInfo>> {
+    let outputs: Vec<Value> = serde_json::from_slice(&query(session, OUTPUTS, "")?)?;
+    Ok(outputs
+        .iter()
+        .filter_map(|output| {
+            if !output.get("active")?.as_bool()? {
+                return None;
+            }
+            let name = output.get("name")?.as_str()?.to_owned();
+            let mode = output.get("current_mode")?;
+            let (mut width, mut height) = crate::compositor::output_dimensions(mode)?;
+            if matches!(
+                output.get("transform").and_then(Value::as_str),
+                Some("90" | "270" | "flipped-90" | "flipped-270")
+            ) {
+                std::mem::swap(&mut width, &mut height);
+            }
+            Some(crate::compositor::OutputInfo {
+                name,
+                physical: (width, height),
+                logical: output
+                    .get("rect")
+                    .and_then(crate::compositor::output_dimensions),
+                scale: output
+                    .get("scale")
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite() && *n > 0.0),
+                refresh: mode
+                    .get("refresh")
+                    .and_then(Value::as_f64)
+                    .filter(|n| *n > 0.0)
+                    .map(|n| n / 1000.0),
+            })
+        })
+        .collect())
+}
+
 pub(crate) fn probe(session: &Session) -> io::Result<()> {
     let version: Value = serde_json::from_slice(&query(session, VERSION, "")?)?;
     if version.get("major").is_some_and(Value::is_u64) {

@@ -1,8 +1,5 @@
 use crate::compositor::{self, Session, Target};
-use crate::config::{
-    Config, GameProfile, OutputResolution, ResolutionMode, atomic_write, cache_dir,
-    parse_custom_template,
-};
+use crate::config::{Config, GameProfile, atomic_write, cache_dir, parse_custom_template};
 use crate::{diagnostics, gamescope};
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -249,6 +246,14 @@ fn launch(
         }
     };
     if profile.passes_through() {
+        diagnostics::log(
+            appid,
+            if profile.bypass_gamescope() {
+                "Gamescope bypass enabled; using Steam command"
+            } else {
+                "Steam default profile; using Steam command"
+            },
+        );
         if let Some(request) = request {
             request.report(LaunchState::Passthrough);
         }
@@ -257,22 +262,75 @@ fn launch(
         return exec_steam(&mut command);
     }
 
-    let target = request.and_then(|request| request.target.as_ref());
-    let mut command = profile_command(&profile, original, || match request {
-        Some(_) => Ok(target.and_then(|target| target.size)),
-        None => Ok(session.focused_target()?.size),
+    let mut target = request.and_then(|request| request.target.clone());
+    if let Some(captured) = target.as_mut() {
+        match session.outputs() {
+            Ok(outputs) => {
+                if let Some(output) = outputs
+                    .iter()
+                    .find(|output| output.name == captured.monitor)
+                {
+                    captured.size = Some(output.physical);
+                    diagnostics::log(appid, &format!("Captured output: {}", output.description()));
+                } else {
+                    diagnostics::log(
+                        appid,
+                        "Captured output is no longer available; resolving the focused output instead",
+                    );
+                    target = None;
+                }
+            }
+            Err(error) => {
+                diagnostics::log(
+                    appid,
+                    &format!("Cannot revalidate captured output: {error}"),
+                );
+                target = None;
+            }
+        }
+    }
+    let mut command = profile_command(&profile, original, || {
+        if let Some(captured) = &target {
+            return Ok(captured.size);
+        }
+        let focused = session.focused_target()?;
+        diagnostics::log(
+            appid,
+            &format!(
+                "Resolved focused output: {} {:?}",
+                focused.monitor, focused.size
+            ),
+        );
+        Ok(focused.size)
     })?;
     let wrapper = profile.profile.label();
     diagnostics::record_command(appid, &command);
+    let capture = if profile.profile.uses_gamescope() && profile.capture_output {
+        match diagnostics::prepare_wrapper_capture(appid, &mut command) {
+            Ok(capture) => Some(capture),
+            Err(error) => {
+                diagnostics::log(
+                    appid,
+                    &format!("Wrapper output capture unavailable: {error}"),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut child = command
         .spawn()
         .map_err(|error| io::Error::other(format!("Cannot execute {wrapper}: {error}")))?;
+    let capture_threads = capture
+        .map(|capture| capture.start(&mut child))
+        .unwrap_or_default();
     if let Some(request) = request {
         request.report(LaunchState::WrapperStarted);
     }
     diagnostics::log(appid, &format!("{wrapper} process started"));
 
-    let status = if let Some(target) = target
+    let status = if let Some(target) = target.as_ref()
         && let Some(workspace) = &target.workspace
     {
         match move_child_window(&mut child, session, target, workspace) {
@@ -300,6 +358,15 @@ fn launch(
         child.wait()?
     };
 
+    let deadline = Instant::now() + Duration::from_millis(250);
+    for worker in capture_threads {
+        while !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if worker.is_finished() {
+            let _ = worker.join();
+        }
+    }
     if status.success() {
         if let Some(request) = request {
             request.report(LaunchState::Finished);
@@ -368,42 +435,23 @@ fn profile_command(
 ) -> io::Result<Command> {
     profile.validate()?;
 
-    let needs_monitor = profile.uses_game_resolution()
-        && profile.resolution == ResolutionMode::ActiveMonitor
-        || profile.profile.uses_gamescope()
-            && profile.output_resolution == OutputResolution::ActiveMonitor;
-    let monitor_size = if needs_monitor {
-        let size = monitor()?;
-        Some(size.ok_or_else(|| {
-            io::Error::other(
-                "Physical monitor resolution unavailable. Select a custom resolution or Default.",
-            )
-        })?)
+    let monitor_size = if profile.requires_monitor() {
+        monitor()?
     } else {
         None
     };
-    let game_size = if profile.uses_game_resolution() {
-        Some(match profile.resolution {
-            ResolutionMode::ActiveMonitor => monitor_size.unwrap(),
-            ResolutionMode::Custom => (profile.width.unwrap(), profile.height.unwrap()),
-        })
+    let sizes = profile.resolve_sizes(monitor_size)?;
+    if profile.profile.uses_gamescope() && !profile.bypass_gamescope() {
+        gamescope::command(
+            profile,
+            original,
+            sizes.game.unwrap(),
+            sizes.output.unwrap(),
+        )
+    } else if profile.passes_through() {
+        original_command(&original)
     } else {
-        None
-    };
-
-    if profile.profile.uses_gamescope() {
-        let game_size = game_size.unwrap();
-        let output_size = match profile.output_resolution {
-            OutputResolution::MatchGame => game_size,
-            OutputResolution::ActiveMonitor => monitor_size.unwrap(),
-            OutputResolution::Custom => (
-                profile.output_width.unwrap(),
-                profile.output_height.unwrap(),
-            ),
-        };
-        gamescope::command(profile, original, game_size, output_size)
-    } else {
-        custom_command(profile, original, game_size)
+        custom_command(profile, original, sizes.game)
     }
 }
 
@@ -565,7 +613,7 @@ mod tests {
 #[cfg(test)]
 mod preview_tests {
     use super::*;
-    use crate::config::ProfileMode;
+    use crate::config::{ProfileMode, ResolutionMode};
 
     #[test]
     fn resolves_custom_arguments_without_requiring_a_session() {

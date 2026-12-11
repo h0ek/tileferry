@@ -29,6 +29,40 @@ pub struct Target {
     pub workspace: Option<Workspace>,
 }
 
+#[derive(Debug, Clone)]
+pub struct OutputInfo {
+    pub name: String,
+    pub physical: (u32, u32),
+    pub logical: Option<(u32, u32)>,
+    pub scale: Option<f64>,
+    pub refresh: Option<f64>,
+}
+
+impl OutputInfo {
+    pub fn description(&self) -> String {
+        let mut text = format!(
+            "{}: {}×{} physical",
+            self.name, self.physical.0, self.physical.1
+        );
+        if let Some((width, height)) = self.logical {
+            text.push_str(&format!(", {width}×{height} logical"));
+        }
+        if let Some(scale) = self.scale {
+            text.push_str(&format!(", scale {scale:.3}"));
+        }
+        if let Some(refresh) = self.refresh {
+            text.push_str(&format!(", {refresh:.2} Hz"));
+        }
+        text
+    }
+}
+
+pub(crate) fn output_dimensions(value: &serde_json::Value) -> Option<(u32, u32)> {
+    let width = u32::try_from(value.get("width")?.as_u64()?).ok()?;
+    let height = u32::try_from(value.get("height")?.as_u64()?).ok()?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
     pub id: Option<i64>,
@@ -140,6 +174,13 @@ impl Session {
         match self.kind {
             Compositor::Hyprland => hyprland::focused_target(self),
             Compositor::Sway => sway::focused_target(self),
+        }
+    }
+
+    pub fn outputs(&self) -> io::Result<Vec<OutputInfo>> {
+        match self.kind {
+            Compositor::Hyprland => hyprland::outputs(self),
+            Compositor::Sway => sway::outputs(self),
         }
     }
 

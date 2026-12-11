@@ -56,15 +56,32 @@ still work. Remove those entries before uninstalling with `--remove-helper`.
    captured for the launch. It places the wrapper window on that workspace when
    it can still find the workspace and identify the window by its PID.
 
-Use **Standalone Steam command** to preview and copy a fixed Launch Options
+The game configuration is organized into **Display**, **Performance**,
+**Window & input**, **Steam** and **Diagnostics** tabs.
+
+In **Display**, choose **Active monitor**, a fixed **Custom** size, or
+**Adaptive** resolution (50–100% of the physical monitor size, optionally capped
+by width). Adaptive sizing preserves the monitor's aspect ratio up to even-pixel
+rounding. Set **Output resolution** to **Active monitor** for upscaling.
+TileFerry does not change the physical monitor mode or force in-game graphics
+settings. The game may still need its resolution selected in its own menu.
+
+**Window & input** contains the outer window mode, cursor controls, backend
+and validated additional Gamescope options. Available flags are checked
+against the installed Gamescope build. **Performance** includes GameMode,
+MangoHud, virtual display refresh and the Gamescope compositor GPU.
+
+Use **Standalone Steam command** in the Steam tab to preview and copy a fixed Launch Options
 line based on the current form and monitor. To use it, replace the helper line
 and start from Steam. The fixed line has no automatic workspace placement or
 TileFerry launch diagnostics.
 
-In **Troubleshooting**, **Launch without Gamescope** lets you test a game
+In **Diagnostics**, **Launch without Gamescope** lets you test a game
 with Steam's original arguments while keeping its Gamescope settings. You can
-also view the last command recorded by the helper, the per-game log and a
-report on the current environment. Review these before sharing.
+view the last command, per-game log and environment report, including monitor
+scales and physical sizes. Optional wrapper output capture retains a rolling
+fragment of up to 128 KiB per stream for each game in the private TileFerry
+state directory. Review commands and logs before sharing.
 
 ## Package a release
 

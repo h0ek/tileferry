@@ -1,4 +1,4 @@
-use crate::config::{GameProfile, ProfileMode};
+use crate::config::{GameProfile, ProfileMode, WindowMode, parse_extra_gamescope_args};
 use std::ffi::OsString;
 use std::io;
 use std::process::Command;
@@ -71,7 +71,15 @@ pub(crate) fn command(
     ] {
         command.arg(require(&[short, long])?).arg(size.to_string());
     }
-    command.arg(require(&["-f", "--fullscreen"])?);
+    match profile.window_mode {
+        WindowMode::Fullscreen => {
+            command.arg(require(&["-f", "--fullscreen"])?);
+        }
+        WindowMode::Borderless => {
+            command.arg(require(&["-b", "--borderless"])?);
+        }
+        WindowMode::Windowed => {}
+    }
     let advertises_value = |flag: &str, value: &str| {
         help.lines().any(|line| {
             let line = line.trim_start();
@@ -86,6 +94,15 @@ pub(crate) fn command(
                     }))
         })
     };
+    if let Some(scaler) = profile.scaling_mode.argument() {
+        let flag = require(&["-S", "--scaler"])?;
+        if !advertises_value("-S", scaler) && !advertises_value("--scaler", scaler) {
+            return Err(io::Error::other(format!(
+                "Gamescope does not advertise the {scaler} scaling mode"
+            )));
+        }
+        command.args([flag, scaler]);
+    }
     if let Some(backend) = profile.gamescope_backend.argument() {
         let flag = require(&["--backend"])?;
         if !advertises_value(flag, backend) {
@@ -126,6 +143,22 @@ pub(crate) fn command(
             command.arg(require(&["-U", "--fsr-upscaling"]).map_err(|_| {
                 io::Error::other("Installed Gamescope does not advertise FSR (--filter fsr or -U)")
             })?);
+        }
+    }
+    if let Some(delay) = profile.cursor_hide_delay {
+        command
+            .arg(require(&["--hide-cursor-delay", "-C"])?)
+            .arg(delay.to_string());
+    }
+    for (flag, value) in parse_extra_gamescope_args(&profile.extra_gamescope_args)? {
+        let option = if flag == "--sharpness" {
+            require(&["--sharpness", "--fsr-sharpness"])?
+        } else {
+            require(&[flag])?
+        };
+        command.arg(option);
+        if let Some(value) = value {
+            command.arg(value);
         }
     }
     if let Some(fps) = profile.fps_limit {

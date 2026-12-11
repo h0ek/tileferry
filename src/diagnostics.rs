@@ -65,6 +65,124 @@ pub fn last_command(appid: u32) -> io::Result<String> {
     }
 }
 
+const CAPTURE_LIMIT: u64 = 128 * 1024;
+
+pub(crate) struct WrapperCapture {
+    lock: fs::File,
+    stdout: fs::File,
+    stderr: fs::File,
+}
+
+pub(crate) fn prepare_wrapper_capture(
+    appid: u32,
+    command: &mut std::process::Command,
+) -> io::Result<WrapperCapture> {
+    let dir = state_dir()?.join("wrapper-output");
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join(format!("{appid}.lock")))?;
+    lock.try_lock()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let open = |stream: &str| -> io::Result<fs::File> {
+        let path = dir.join(format!("{appid}.{stream}"));
+        crate::config::atomic_write(&path, b"")?;
+        OpenOptions::new().write(true).open(path)
+    };
+    let stdout = open("stdout")?;
+    let stderr = open("stderr")?;
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    Ok(WrapperCapture {
+        lock,
+        stdout,
+        stderr,
+    })
+}
+
+impl WrapperCapture {
+    pub(crate) fn start(self, child: &mut std::process::Child) -> Vec<std::thread::JoinHandle<()>> {
+        let Self {
+            lock,
+            stdout,
+            stderr,
+        } = self;
+        let lock = std::sync::Arc::new(lock);
+        let mut threads = Vec::new();
+        if let Some(stream) = child.stdout.take() {
+            let lock = lock.clone();
+            threads.push(std::thread::spawn(move || {
+                let _lock = lock;
+                capture_stream(stream, stdout, io::stdout());
+            }));
+        }
+        if let Some(stream) = child.stderr.take() {
+            threads.push(std::thread::spawn(move || {
+                let _lock = lock;
+                capture_stream(stream, stderr, io::stderr());
+            }));
+        }
+        threads
+    }
+}
+
+fn capture_stream(mut stream: impl io::Read, mut file: fs::File, mut forward: impl Write) {
+    use std::io::{Seek, SeekFrom};
+    let mut buffer = [0_u8; 8192];
+    let mut size = 0_u64;
+    let mut recording = true;
+    loop {
+        let count = match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if recording {
+            if size + count as u64 > CAPTURE_LIMIT {
+                recording = file
+                    .set_len(0)
+                    .and_then(|_| file.seek(SeekFrom::Start(0)))
+                    .is_ok();
+                size = 0;
+            }
+            if recording {
+                recording = file.write_all(&buffer[..count]).is_ok();
+                size += count as u64;
+            }
+        }
+        let _ = forward.write_all(&buffer[..count]);
+        let _ = forward.flush();
+    }
+}
+
+pub fn wrapper_output(appid: u32) -> io::Result<String> {
+    use std::io::Read;
+    let dir = state_dir()?.join("wrapper-output");
+    let mut output = String::new();
+    for stream in ["stdout", "stderr"] {
+        let file = match fs::File::open(dir.join(format!("{appid}.{stream}"))) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        file.take(CAPTURE_LIMIT).read_to_end(&mut bytes)?;
+        output.push_str(&format!("--- {stream} (rolling capture) ---\n"));
+        output.extend(
+            String::from_utf8_lossy(&bytes)
+                .chars()
+                .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t')),
+        );
+        output.push('\n');
+    }
+    Ok(output)
+}
+
 pub fn launch_log(appid: u32) -> io::Result<String> {
     let dir = state_dir()?;
     let mut entries = Vec::new();
@@ -87,8 +205,28 @@ pub fn environment_report() -> String {
     use std::process::Command;
 
     let mut lines = vec![format!("TileFerry {}", env!("CARGO_PKG_VERSION"))];
+    for (name, path) in [
+        ("Kernel", "/proc/sys/kernel/osrelease"),
+        ("NVIDIA driver", "/sys/module/nvidia/version"),
+    ] {
+        if let Ok(value) = fs::read_to_string(path) {
+            lines.push(format!("{name}: {}", value.trim()));
+        }
+    }
     if let Some(session) = crate::compositor::active() {
         lines.push(format!("Compositor IPC: {}", session.label()));
+        match session.outputs() {
+            Ok(outputs) => {
+                let mut scales = outputs.iter().filter_map(|output| output.scale);
+                if let Some(first) = scales.next()
+                    && scales.any(|scale| (scale - first).abs() > 0.001)
+                {
+                    lines.push("Mixed output scaling detected".into());
+                }
+                lines.extend(outputs.iter().map(|output| output.description()));
+            }
+            Err(error) => lines.push(format!("Output enumeration unavailable: {error}")),
+        }
         if let Ok(target) = session.focused_target()
             && let Some((width, height)) = target.size
         {

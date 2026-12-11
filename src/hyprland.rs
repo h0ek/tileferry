@@ -46,6 +46,40 @@ fn query<T: DeserializeOwned>(session: &Session, command: &str) -> io::Result<T>
     Ok(serde_json::from_slice(&request(session, command)?)?)
 }
 
+pub(crate) fn outputs(session: &Session) -> io::Result<Vec<crate::compositor::OutputInfo>> {
+    let monitors: Vec<Value> = query(session, "j/monitors")?;
+    Ok(monitors
+        .iter()
+        .filter_map(|monitor| {
+            if monitor.get("disabled").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            let name = monitor.get("name")?.as_str()?.to_owned();
+            let (mut width, mut height) = crate::compositor::output_dimensions(monitor)?;
+            if matches!(
+                monitor.get("transform").and_then(Value::as_u64),
+                Some(1 | 3 | 5 | 7)
+            ) {
+                std::mem::swap(&mut width, &mut height);
+            }
+            let scale = monitor
+                .get("scale")
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite() && *n > 0.0);
+            Some(crate::compositor::OutputInfo {
+                name,
+                physical: (width, height),
+                logical: None,
+                scale,
+                refresh: monitor
+                    .get("refreshRate")
+                    .and_then(Value::as_f64)
+                    .filter(|n| *n > 0.0),
+            })
+        })
+        .collect())
+}
+
 pub(crate) fn probe(session: &Session) -> io::Result<()> {
     let version: Value = query(session, "j/version")?;
     if version.is_object() {

@@ -59,6 +59,7 @@ pub enum ResolutionMode {
     #[default]
     ActiveMonitor,
     Custom,
+    Adaptive,
 }
 
 impl ResolutionMode {
@@ -66,14 +67,15 @@ impl ResolutionMode {
         match self {
             Self::ActiveMonitor => "Active monitor",
             Self::Custom => "Custom",
+            Self::Adaptive => "Adaptive",
         }
     }
 
     pub fn from_index(index: u32) -> Self {
-        if index == 1 {
-            Self::Custom
-        } else {
-            Self::ActiveMonitor
+        match index {
+            1 => Self::Custom,
+            2 => Self::Adaptive,
+            _ => Self::ActiveMonitor,
         }
     }
 
@@ -81,6 +83,7 @@ impl ResolutionMode {
         match self {
             Self::ActiveMonitor => 0,
             Self::Custom => 1,
+            Self::Adaptive => 2,
         }
     }
 }
@@ -164,11 +167,57 @@ impl ScalingFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMode {
+    #[default]
+    Fullscreen,
+    Borderless,
+    Windowed,
+}
+
+impl WindowMode {
+    pub const ALL: [Self; 3] = [Self::Fullscreen, Self::Borderless, Self::Windowed];
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScalingMode {
+    #[default]
+    Auto,
+    Fit,
+    Fill,
+    Stretch,
+    Integer,
+}
+
+impl ScalingMode {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Fit,
+        Self::Fill,
+        Self::Stretch,
+        Self::Integer,
+    ];
+
+    pub fn argument(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Fit => Some("fit"),
+            Self::Fill => Some("fill"),
+            Self::Stretch => Some("stretch"),
+            Self::Integer => Some("integer"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct GameProfile {
     pub profile: ProfileMode,
     pub resolution: ResolutionMode,
+    pub adaptive_percent: u32,
+    pub adaptive_max_width: Option<u32>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub output_resolution: OutputResolution,
@@ -176,6 +225,11 @@ pub struct GameProfile {
     pub output_height: Option<u32>,
     pub force_windows_fullscreen: bool,
     pub force_grab_cursor: bool,
+    pub cursor_hide_delay: Option<u32>,
+    pub window_mode: WindowMode,
+    pub scaling_mode: ScalingMode,
+    pub extra_gamescope_args: String,
+    pub capture_output: bool,
     pub fsr: bool,
     pub fps_limit: Option<u32>,
     pub mangoapp: bool,
@@ -192,6 +246,8 @@ impl Default for GameProfile {
         Self {
             profile: ProfileMode::Default,
             resolution: ResolutionMode::ActiveMonitor,
+            adaptive_percent: 75,
+            adaptive_max_width: None,
             width: None,
             height: None,
             output_resolution: OutputResolution::MatchGame,
@@ -199,6 +255,11 @@ impl Default for GameProfile {
             output_height: None,
             force_windows_fullscreen: true,
             force_grab_cursor: false,
+            cursor_hide_delay: None,
+            window_mode: WindowMode::Fullscreen,
+            scaling_mode: ScalingMode::Auto,
+            extra_gamescope_args: String::new(),
+            capture_output: false,
             fsr: false,
             fps_limit: None,
             mangoapp: false,
@@ -228,14 +289,77 @@ impl GameProfile {
                     || self.custom_template.contains("{height}"))
     }
 
+    pub fn requires_monitor(&self) -> bool {
+        !self.passes_through()
+            && (self.uses_game_resolution()
+                && matches!(
+                    self.resolution,
+                    ResolutionMode::ActiveMonitor | ResolutionMode::Adaptive
+                )
+                || self.profile.uses_gamescope()
+                    && self.output_resolution == OutputResolution::ActiveMonitor)
+    }
+
+    pub fn resolve_sizes(&self, monitor: Option<(u32, u32)>) -> io::Result<ResolvedSizes> {
+        self.validate()?;
+        if self.passes_through() {
+            return Ok(ResolvedSizes {
+                game: None,
+                output: None,
+            });
+        }
+        let monitor_size = || {
+            monitor.ok_or_else(|| io::Error::other(
+            "Physical monitor resolution unavailable. Select a custom resolution or Steam default."
+        ))
+        };
+        let game = if self.uses_game_resolution() {
+            Some(match self.resolution {
+                ResolutionMode::ActiveMonitor => monitor_size()?,
+                ResolutionMode::Custom => (self.width.unwrap(), self.height.unwrap()),
+                ResolutionMode::Adaptive => adaptive_size(
+                    monitor_size()?,
+                    self.adaptive_percent,
+                    self.adaptive_max_width,
+                )?,
+            })
+        } else {
+            None
+        };
+        let output = if self.profile.uses_gamescope() {
+            Some(match self.output_resolution {
+                OutputResolution::MatchGame => game.unwrap(),
+                OutputResolution::ActiveMonitor => monitor_size()?,
+                OutputResolution::Custom => {
+                    (self.output_width.unwrap(), self.output_height.unwrap())
+                }
+            })
+        } else {
+            None
+        };
+        Ok(ResolvedSizes { game, output })
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         if self.profile == ProfileMode::Default {
             return Ok(());
         }
-        if self.uses_game_resolution() && self.resolution == ResolutionMode::Custom {
-            validate_size("game", self.width, self.height)?;
+        if self.uses_game_resolution() {
+            match self.resolution {
+                ResolutionMode::Custom => validate_size("game", self.width, self.height)?,
+                ResolutionMode::Adaptive => {
+                    validate_adaptive(self.adaptive_percent, self.adaptive_max_width)?;
+                }
+                ResolutionMode::ActiveMonitor => {}
+            }
         }
         if self.profile.uses_gamescope() {
+            if self.cursor_hide_delay.is_some_and(|delay| delay > 600_000) {
+                return Err(io::Error::other(
+                    "Cursor hide delay must be between 0 and 600000 ms",
+                ));
+            }
+            parse_extra_gamescope_args(&self.extra_gamescope_args)?;
             if self.output_resolution == OutputResolution::Custom {
                 validate_size("output", self.output_width, self.output_height)?;
             }
@@ -268,6 +392,127 @@ impl GameProfile {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedSizes {
+    pub game: Option<(u32, u32)>,
+    pub output: Option<(u32, u32)>,
+}
+
+fn validate_adaptive(percent: u32, max_width: Option<u32>) -> io::Result<()> {
+    if !(50..=100).contains(&percent) {
+        return Err(io::Error::other(
+            "Adaptive resolution scale must be between 50 and 100 percent",
+        ));
+    }
+    if max_width.is_some_and(|width| !(640..=16384).contains(&width)) {
+        return Err(io::Error::other(
+            "Adaptive maximum width must be between 640 and 16384",
+        ));
+    }
+    Ok(())
+}
+
+pub fn adaptive_size(
+    (width, height): (u32, u32),
+    percent: u32,
+    max_width: Option<u32>,
+) -> io::Result<(u32, u32)> {
+    validate_adaptive(percent, max_width)?;
+    if width == 0 || height == 0 {
+        return Err(io::Error::other("Physical monitor resolution unavailable"));
+    }
+    let (width, height) = (u64::from(width), u64::from(height));
+    let mut numerator = u64::from(percent);
+    let mut denominator = 100_u64;
+    if let Some(cap) = max_width
+        && width * numerator > u64::from(cap) * denominator
+    {
+        numerator = u64::from(cap);
+        denominator = width;
+    }
+    let even = |axis: u64| -> io::Result<u32> {
+        let scaled = axis * numerator / denominator / 2 * 2;
+        u32::try_from(scaled).map_err(io::Error::other)
+    };
+    let size = (even(width)?, even(height)?);
+    validate_size("adaptive game", Some(size.0), Some(size.1))?;
+    Ok(size)
+}
+
+pub(crate) fn parse_extra_gamescope_args(
+    text: &str,
+) -> io::Result<Vec<(&'static str, Option<String>)>> {
+    if text.len() > 4096 || text.chars().any(|ch| ch.is_control()) {
+        return Err(io::Error::other(
+            "Additional Gamescope arguments must be a single line of at most 4096 bytes",
+        ));
+    }
+    let words = shlex::split(text)
+        .ok_or_else(|| io::Error::other("Invalid additional Gamescope argument quoting"))?;
+    let mut args = Vec::new();
+    let mut words = words.into_iter();
+    while let Some(word) = words.next() {
+        let (flag, inline) = word
+            .split_once('=')
+            .map_or((word.as_str(), None), |(key, value)| {
+                (key, Some(value.to_owned()))
+            });
+        let (canonical, bounds) = match flag {
+            "--sharpness" | "--fsr-sharpness" => ("--sharpness", Some((0, 20))),
+            "--nested-unfocused-refresh" => ("--nested-unfocused-refresh", Some((1, 1000))),
+            "--framerate-limit" => ("--framerate-limit", Some((1, 1000))),
+            "--mouse-sensitivity" => ("--mouse-sensitivity", None),
+            "--force-composition" => ("--force-composition", None),
+            "--adaptive-sync" => ("--adaptive-sync", None),
+            "--expose-wayland" => ("--expose-wayland", None),
+            _ => {
+                return Err(io::Error::other(format!(
+                    "Additional option {flag} is not allowed; use the corresponding setting or Custom command"
+                )));
+            }
+        };
+        if args.iter().any(|(existing, _)| *existing == canonical) {
+            return Err(io::Error::other(format!(
+                "Duplicate Gamescope option {canonical}"
+            )));
+        }
+        let value = if let Some((min, max)) = bounds {
+            let value = inline
+                .or_else(|| words.next())
+                .ok_or_else(|| io::Error::other(format!("Missing value for {canonical}")))?;
+            let number = value
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (min..=max).contains(n))
+                .ok_or_else(|| {
+                    io::Error::other(format!("{canonical} must be between {min} and {max}"))
+                })?;
+            Some(number.to_string())
+        } else if canonical == "--mouse-sensitivity" {
+            let value = inline
+                .or_else(|| words.next())
+                .ok_or_else(|| io::Error::other("Missing mouse sensitivity"))?;
+            let number = value
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && (0.01..=100.0).contains(n))
+                .ok_or_else(|| {
+                    io::Error::other("Mouse sensitivity must be between 0.01 and 100")
+                })?;
+            Some(number.to_string())
+        } else {
+            if inline.is_some() {
+                return Err(io::Error::other(format!(
+                    "{canonical} does not accept a value"
+                )));
+            }
+            None
+        };
+        args.push((canonical, value));
+    }
+    Ok(args)
 }
 
 fn validate_size(label: &str, width: Option<u32>, height: Option<u32>) -> io::Result<()> {
@@ -539,5 +784,121 @@ mod tests {
         assert!(parse_custom_template("gamescope -- {command} {command}").is_err());
         assert!(parse_custom_template("gamescope -- '{command}").is_err());
         assert!(parse_custom_template("echo prefix{command}").is_err());
+    }
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::*;
+
+    #[test]
+    fn scales_monitors_and_preserves_aspect() {
+        assert_eq!(adaptive_size((2560, 1440), 75, None).unwrap(), (1920, 1080));
+        assert_eq!(adaptive_size((2880, 1800), 75, None).unwrap(), (2160, 1350));
+        assert_eq!(
+            adaptive_size((2880, 1800), 75, Some(1920)).unwrap(),
+            (1920, 1200)
+        );
+        assert_eq!(
+            adaptive_size((1920, 1080), 100, Some(2560)).unwrap(),
+            (1920, 1080)
+        );
+        assert_eq!(adaptive_size((1440, 2560), 75, None).unwrap(), (1080, 1920));
+    }
+
+    #[test]
+    fn resolves_input_and_output_for_both_monitors() {
+        let profile = GameProfile {
+            profile: ProfileMode::Gamescope,
+            resolution: ResolutionMode::Adaptive,
+            adaptive_percent: 75,
+            adaptive_max_width: Some(1920),
+            output_resolution: OutputResolution::ActiveMonitor,
+            ..GameProfile::default()
+        };
+        assert_eq!(
+            profile.resolve_sizes(Some((2560, 1440))).unwrap(),
+            ResolvedSizes {
+                game: Some((1920, 1080)),
+                output: Some((2560, 1440))
+            }
+        );
+        assert_eq!(
+            profile.resolve_sizes(Some((2880, 1800))).unwrap(),
+            ResolvedSizes {
+                game: Some((1920, 1200)),
+                output: Some((2880, 1800))
+            }
+        );
+        assert!(profile.resolve_sizes(None).is_err());
+        let profile = GameProfile {
+            skip_gamescope: true,
+            ..profile
+        };
+        assert!(!profile.requires_monitor());
+        assert_eq!(
+            profile.resolve_sizes(None).unwrap(),
+            ResolvedSizes {
+                game: None,
+                output: None
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_adaptive_dimensions() {
+        assert!(adaptive_size((0, 1440), 75, None).is_err());
+        assert!(adaptive_size((2560, 1440), 0, None).is_err());
+        assert!(adaptive_size((2560, 1440), 101, None).is_err());
+        assert!(adaptive_size((2560, 1440), 75, Some(319)).is_err());
+        assert!(adaptive_size((320, 320), 50, None).is_err());
+        let (w, h) = adaptive_size((3440, 1440), 67, None).unwrap();
+        assert_eq!(w % 2, 0);
+        assert_eq!(h % 2, 0);
+    }
+
+    #[test]
+    fn extra_arguments_are_typed_and_cannot_override_managed_options() {
+        assert_eq!(
+            parse_extra_gamescope_args("--sharpness=8 --force-composition --mouse-sensitivity 0.8")
+                .unwrap(),
+            vec![
+                ("--sharpness", Some("8".into())),
+                ("--force-composition", None),
+                ("--mouse-sensitivity", Some("0.8".into()))
+            ]
+        );
+        for invalid in [
+            "--",
+            "-w 1920",
+            "--backend drm",
+            "--sharpness 21",
+            "--sharpness",
+            "--sharpness 2 --fsr-sharpness 3",
+            "--force-composition=1",
+            "--mouse-sensitivity NaN",
+            "--hide-cursor-delay 99999",
+            "--force-composition;id",
+            "--cursor /tmp/a",
+        ] {
+            assert!(parse_extra_gamescope_args(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn legacy_profiles_keep_their_defaults() {
+        let profile: GameProfile = toml::from_str(
+            r#"profile = "gamescope"
+resolution = "custom"
+width = 1920
+height = 1080
+"#,
+        )
+        .unwrap();
+        assert_eq!(profile.resolution, ResolutionMode::Custom);
+        assert_eq!(profile.window_mode, WindowMode::Fullscreen);
+        assert_eq!(profile.adaptive_percent, 75);
+        assert!(!profile.capture_output);
+        assert!(profile.extra_gamescope_args.is_empty());
     }
 }

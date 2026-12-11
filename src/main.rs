@@ -10,7 +10,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use tileferry::config::{
     Config, GameProfile, GamescopeBackend, OutputResolution, ProfileMode, ResolutionMode,
-    ScalingFilter,
+    ScalingFilter, ScalingMode, WindowMode,
 };
 use tileferry::runner::{LaunchRequest, LaunchState};
 use tileferry::{compositor, diagnostics, runner, steam};
@@ -535,8 +535,8 @@ fn open_config_window(
         .title(format!("Configure {}", game.name))
         .transient_for(parent)
         .modal(true)
-        .default_width(560)
-        .default_height(600)
+        .default_width(680)
+        .default_height(620)
         .build();
 
     let header = gtk::HeaderBar::new();
@@ -544,11 +544,13 @@ fn open_config_window(
     header.set_title_widget(Some(&adw::WindowTitle::new(&game.name, "")));
     window.set_titlebar(Some(&header));
 
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    root.set_margin_top(16);
-    root.set_margin_bottom(16);
-    root.set_margin_start(16);
-    root.set_margin_end(16);
+    let root = settings_page();
+    let performance = settings_page();
+    let input_page = settings_page();
+    let steam_page = settings_page();
+    let diagnostic_page = settings_page();
+    let monitor_preview = hint("Detecting the focused monitor…");
+    root.append(&monitor_preview);
 
     root.append(&section_heading("Launch settings"));
     let profile = gtk::DropDown::from_strings(&[
@@ -558,14 +560,47 @@ fn open_config_window(
         "Custom command",
     ]);
     profile.set_selected(current.profile.index());
-    root.append(&labelled("Launch mode", &profile));
+    root.append(&setting_row(
+        "Launch mode",
+        &profile,
+        "Choose Steam passthrough, Gamescope, legacy Unity or a custom argument template.",
+    ));
 
-    let resolution = gtk::DropDown::from_strings(&["Active monitor", "Custom"]);
+    let resolution = gtk::DropDown::from_strings(&["Active monitor", "Custom", "Adaptive"]);
     resolution.set_selected(current.resolution.index());
-    let resolution_row = labelled("Game resolution", &resolution);
+    let resolution_row = setting_row(
+        "Game resolution",
+        &resolution,
+        "Virtual game display. Active monitor uses physical pixels; Adaptive scales them; Custom sets a fixed size.",
+    );
     root.append(&resolution_row);
     let (dimensions, width, height) = dimension_entries(current.width, current.height);
+    let dimensions = setting_row(
+        "Game size (px)",
+        &dimensions,
+        "Width and height of the virtual game display.",
+    );
     root.append(&dimensions);
+    let adaptive = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let adaptive_percent = gtk::SpinButton::with_range(50.0, 100.0, 1.0);
+    adaptive_percent.set_value(f64::from(current.adaptive_percent));
+    adaptive_percent.set_numeric(true);
+    adaptive.append(&setting_row(
+        "Resolution scale (%)",
+        &adaptive_percent,
+        "Percentage of physical monitor width and height, rounded down to even pixels.",
+    ));
+    let adaptive_max_width = number_entry("No maximum", current.adaptive_max_width);
+    adaptive.append(&setting_row(
+        "Maximum game width",
+        &adaptive_max_width,
+        "Optional width cap in pixels. Height follows the monitor aspect ratio.",
+    ));
+    let adaptive_hint = hint(
+        "Adaptive resolution is calculated at launch. Set Output resolution to Active monitor for upscaling.",
+    );
+    adaptive.append(&adaptive_hint);
+    root.append(&adaptive);
 
     let gamescope = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let filters = [
@@ -581,23 +616,42 @@ fn open_config_window(
         *fsr == current.fsr && (*fsr || *filter == current.scaling_filter)
     });
     filter.set_selected(selected_filter.unwrap_or_default() as u32);
-    gamescope.append(&labelled("Scaling filter", &filter));
+    filter.set_tooltip_text(Some("FSR and NIS sharpen spatial upscaling; Linear smooths, Nearest and Pixel retain sharp pixel edges."));
     let mangoapp = check("Show MangoHud overlay", current.mangoapp);
     let gamemode = check("Enable GameMode", current.gamemode);
-    gamescope.append(&mangoapp);
-    gamescope.append(&gamemode);
+    let performance_options = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    performance.append(&section_heading("Performance and overlay"));
+    performance_options.append(&toggle_row(
+        &gamemode,
+        "Temporarily requests system performance optimizations. Requires gamemoderun.",
+    ));
+    performance_options.append(&toggle_row(
+        &mangoapp,
+        "Gamescope performance overlay. Requires MangoHud's mangoapp executable.",
+    ));
+    performance.append(&performance_options);
 
     let skip_gamescope = check("Launch without Gamescope", current.skip_gamescope);
     skip_gamescope.set_visible(current.profile.uses_gamescope());
-    let advanced = gtk::Expander::new(Some("Advanced Gamescope settings"));
-    let advanced_options = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    advanced_options.set_margin_top(8);
+    let capture_output = check("Capture wrapper output", current.capture_output);
+    capture_output.set_visible(current.profile.uses_gamescope());
+    capture_output.set_tooltip_text(Some(
+        "Save bounded stdout/stderr logs for this game. Logs can contain private information.",
+    ));
+    let advanced_options = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    input_page.append(&section_heading("Window and input"));
+    input_page.append(&advanced_options);
     let output_resolution =
-        gtk::DropDown::from_strings(&["Match game", "Active monitor", "Custom"]);
+        gtk::DropDown::from_strings(&["Match internal resolution", "Active monitor", "Custom"]);
     output_resolution.set_selected(current.output_resolution.index());
-    advanced_options.append(&labelled("Output resolution", &output_resolution));
+    gamescope.append(&setting_row("Output resolution", &output_resolution, "Gamescope output size. Match internal resolution uses TileFerry's game size, not the game's settings. Active monitor enables native-size output."));
     let (output_dims, output_width, output_height) =
         dimension_entries(current.output_width, current.output_height);
+    let output_dims = setting_row(
+        "Output size (px)",
+        &output_dims,
+        "Custom Gamescope output width and height.",
+    );
     output_dims.set_visible(current.output_resolution == OutputResolution::Custom);
     output_resolution.connect_selected_notify({
         let output_dims = output_dims.clone();
@@ -605,7 +659,16 @@ fn open_config_window(
             output_dims.set_visible(selection.selected() == OutputResolution::Custom.index())
         }
     });
-    advanced_options.append(&output_dims);
+    gamescope.append(&output_dims);
+    gamescope.append(&setting_row("Scaling filter", &filter, "FSR/NIS sharpen upscaled 3D images; Linear smooths, Nearest and Pixel preserve sharp pixel edges."));
+    let scaler = gtk::DropDown::from_strings(&["Automatic", "Fit", "Fill", "Stretch", "Integer"]);
+    scaler.set_selected(
+        ScalingMode::ALL
+            .iter()
+            .position(|mode| *mode == current.scaling_mode)
+            .unwrap() as u32,
+    );
+    gamescope.append(&setting_row("Scaling mode", &scaler, "Fit preserves aspect ratio; Fill may crop; Stretch changes aspect; Integer uses whole-number scaling."));
 
     let fullscreen = check(
         "Force game windows fullscreen",
@@ -613,7 +676,11 @@ fn open_config_window(
     );
     let grab = check("Force cursor grab", current.force_grab_cursor);
     let fps = number_entry("Gamescope default", current.fps_limit);
-    advanced_options.append(&labelled("Nested refresh (Hz)", &fps));
+    performance_options.append(&setting_row(
+        "Nested refresh (Hz)",
+        &fps,
+        "Virtual display refresh rate. Not a guaranteed FPS limit; blank uses Gamescope's default.",
+    ));
     let backend = gtk::DropDown::from_strings(&["Automatic", "Wayland", "SDL"]);
     backend.set_selected(
         GamescopeBackend::ALL
@@ -625,33 +692,72 @@ fn open_config_window(
         .text(&current.vulkan_device)
         .placeholder_text("Automatic · vendor:device")
         .build();
-    advanced_options.append(&labelled("Backend", &backend));
-    advanced_options.append(&labelled("Gamescope Vulkan device", &gpu));
-    advanced_options.append(&hint(
-        "The Vulkan device setting selects Gamescope’s compositor GPU.",
+    let window_mode = gtk::DropDown::from_strings(&["Fullscreen", "Borderless", "Windowed"]);
+    window_mode.set_selected(
+        WindowMode::ALL
+            .iter()
+            .position(|mode| *mode == current.window_mode)
+            .unwrap() as u32,
+    );
+    advanced_options.append(&setting_row(
+        "Gamescope window",
+        &window_mode,
+        "Controls the outer Gamescope window, not the fullscreen setting of the game itself.",
     ));
-    for toggle in [&fullscreen, &grab] {
-        advanced_options.append(toggle);
-    }
-    advanced.set_child(Some(&advanced_options));
-    advanced.set_visible(current.profile.uses_gamescope());
+    advanced_options.append(&toggle_row(
+        &fullscreen,
+        "Forces game windows inside Gamescope to match the virtual display.",
+    ));
+    advanced_options.append(&toggle_row(&grab, "Always use relative mouse mode. Some games or backends may hide the cursor when this is enabled."));
+    let cursor_delay = number_entry("Gamescope default", current.cursor_hide_delay);
+    advanced_options.append(&setting_row(
+        "Cursor hide delay (ms)",
+        &cursor_delay,
+        "Delay before Gamescope hides an idle cursor. This does not fix pointer-lock bugs.",
+    ));
+    advanced_options.append(&section_heading("Compatibility"));
+    advanced_options.append(&setting_row("Backend", &backend, "Automatic detection or explicit Wayland/SDL. Compatibility varies by driver and compositor."));
+    performance_options.append(&setting_row(
+        "Gamescope Vulkan device",
+        &gpu,
+        "Compositor GPU in vendor:device format, not the GPU selected by the game.",
+    ));
+    let extra_args = gtk::Entry::builder()
+        .text(&current.extra_gamescope_args)
+        .placeholder_text("--sharpness 8")
+        .build();
+    advanced_options.append(&setting_row("Additional arguments", &extra_args, "Only supported, non-conflicting options are accepted. Arguments are passed directly, without a shell."));
+    advanced_options.append(&hint("Allowed: --sharpness, --nested-unfocused-refresh, --framerate-limit, --mouse-sensitivity, --force-composition, --adaptive-sync, --expose-wayland. Installed Gamescope must advertise each option."));
+    let no_performance = hint("Performance options are available for Gamescope profiles.");
+    let no_input = hint("Window and input options are available for Gamescope profiles.");
+    performance.append(&no_performance);
+    input_page.append(&no_input);
+    let uses_gamescope = current.profile.uses_gamescope();
+    advanced_options.set_visible(uses_gamescope);
+    performance_options.set_visible(uses_gamescope);
+    no_performance.set_visible(!uses_gamescope);
+    no_input.set_visible(!uses_gamescope);
     gamescope.set_visible(current.profile.uses_gamescope());
     root.append(&gamescope);
 
     let custom = gtk::Entry::new();
     custom.set_text(&current.custom_template);
     custom.set_placeholder_text(Some("gamescope -f -- {command}"));
-    let custom_box = labelled("Custom template", &custom);
-    custom_box.append(&hint(
-        "Use one standalone {command}. {width} and {height} are optional.",
-    ));
-    custom_box.set_visible(current.profile == ProfileMode::Custom);
-    root.append(&custom_box);
+    let custom_box = setting_row(
+        "Custom template",
+        &custom,
+        "Argument template with one standalone {command} and optional {width}/{height}. Not a shell script.",
+    );
+    let custom_hint = hint("Use one standalone {command}. {width} and {height} are optional.");
+    let custom_group = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    custom_group.append(&custom_box);
+    custom_group.append(&custom_hint);
+    custom_group.set_visible(current.profile == ProfileMode::Custom);
+    root.append(&custom_group);
 
-    root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    root.append(&section_heading("Steam Launch Options"));
+    steam_page.append(&section_heading("Steam Launch Options"));
     let steam_default = hint("Steam default uses the game’s current Steam Launch Options.");
-    root.append(&steam_default);
+    steam_page.append(&steam_default);
     let steam_setup = gtk::Box::new(gtk::Orientation::Vertical, 8);
     steam_setup.append(&hint(
         "In Steam, open the game’s Properties and paste this into Launch Options.",
@@ -675,12 +781,11 @@ fn open_config_window(
         }
         Err(error) => steam_setup.append(&hint(error)),
     }
-    root.append(&steam_setup);
-    root.append(&advanced);
+    steam_page.append(&steam_setup);
 
-    let standalone = gtk::Expander::new(Some("Standalone Steam command"));
+    steam_page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    steam_page.append(&section_heading("Standalone Steam command"));
     let standalone_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    standalone_box.set_margin_top(8);
     standalone_box.append(&hint(
         "Preview the current settings as a fixed Steam Launch Options line. To use it, replace the helper line and launch from Steam. TileFerry’s automatic workspace placement and launch diagnostics require the helper.",
     ));
@@ -698,24 +803,35 @@ fn open_config_window(
         .build();
     preview_output.add_css_class("monospace");
     standalone_box.append(&preview_output);
-    standalone.set_child(Some(&standalone_box));
-    root.append(&standalone);
+    steam_page.append(&standalone_box);
 
     let non_default = current.profile != ProfileMode::Default;
     resolution_row.set_visible(non_default);
     steam_setup.set_visible(non_default);
     steam_default.set_visible(!non_default);
     dimensions.set_visible(non_default && current.resolution == ResolutionMode::Custom);
+    adaptive.set_visible(non_default && current.resolution == ResolutionMode::Adaptive);
     {
         let dimensions = dimensions.clone();
+        let adaptive = adaptive.clone();
+        let output_resolution = output_resolution.clone();
         resolution.connect_selected_notify(move |resolution| {
-            dimensions.set_visible(resolution.selected() == ResolutionMode::Custom.index());
+            let mode = ResolutionMode::from_index(resolution.selected());
+            dimensions.set_visible(mode == ResolutionMode::Custom);
+            adaptive.set_visible(mode == ResolutionMode::Adaptive);
+            if mode == ResolutionMode::Adaptive
+                && output_resolution.selected() == OutputResolution::MatchGame.index()
+            {
+                output_resolution.set_selected(OutputResolution::ActiveMonitor.index());
+            }
         });
     }
     {
         let resolution = resolution.clone();
         let gamescope = gamescope.clone();
         let skip_gamescope = skip_gamescope.clone();
+        let adaptive = adaptive.clone();
+        let capture_output = capture_output.clone();
         profile.connect_selected_notify(move |profile| {
             let mode = ProfileMode::from_index(profile.selected());
             let non_default = mode != ProfileMode::Default;
@@ -725,15 +841,21 @@ fn open_config_window(
             );
             steam_setup.set_visible(non_default);
             steam_default.set_visible(!non_default);
+            adaptive.set_visible(
+                non_default && resolution.selected() == ResolutionMode::Adaptive.index(),
+            );
             gamescope.set_visible(mode.uses_gamescope());
-            advanced.set_visible(mode.uses_gamescope());
+            advanced_options.set_visible(mode.uses_gamescope());
+            performance_options.set_visible(mode.uses_gamescope());
+            no_performance.set_visible(!mode.uses_gamescope());
+            no_input.set_visible(!mode.uses_gamescope());
             skip_gamescope.set_visible(mode.uses_gamescope());
-            custom_box.set_visible(mode == ProfileMode::Custom);
+            capture_output.set_visible(mode.uses_gamescope());
+            custom_group.set_visible(mode == ProfileMode::Custom);
         });
     }
 
-    let tools = gtk::Expander::new(Some("Troubleshooting"));
-    tools.set_expanded(current.profile.uses_gamescope() && current.skip_gamescope);
+    diagnostic_page.append(&section_heading("Troubleshooting"));
     let tool_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
     let actions = gtk::FlowBox::builder()
         .selection_mode(gtk::SelectionMode::None)
@@ -744,7 +866,8 @@ fn open_config_window(
     let last = gtk::Button::with_label("Last launch command");
     let log = gtk::Button::with_label("Launch log");
     let report = gtk::Button::with_label("Environment report");
-    for button in [&last, &log, &report] {
+    let wrapper_log = gtk::Button::with_label("Wrapper output");
+    for button in [&last, &log, &report, &wrapper_log] {
         actions.insert(button, -1);
     }
     let output = gtk::TextView::builder()
@@ -779,21 +902,31 @@ fn open_config_window(
     tool_box.append(&actions);
     tool_box.append(&output_scroll);
     tool_box.append(&copy);
+    tool_box.prepend(&capture_output);
+    skip_gamescope.set_tooltip_text(Some(
+        "Run Steam's original game command without Gamescope while keeping the saved profile.",
+    ));
     tool_box.prepend(&skip_gamescope);
-    tools.set_child(Some(&tool_box));
-    root.append(&tools);
+    diagnostic_page.append(&tool_box);
 
     let read_profile = Rc::new(move || -> Result<GameProfile, String> {
         let mode = ProfileMode::from_index(profile.selected());
-        let mut new_profile = GameProfile {
-            profile: mode,
-            ..GameProfile::default()
+        let mut new_profile = if mode == ProfileMode::Default {
+            GameProfile::default()
+        } else {
+            current.clone()
         };
+        new_profile.profile = mode;
         if mode != ProfileMode::Default {
             new_profile.resolution = ResolutionMode::from_index(resolution.selected());
             if new_profile.resolution == ResolutionMode::Custom {
                 new_profile.width = width.text().trim().parse().ok();
                 new_profile.height = height.text().trim().parse().ok();
+            }
+            if new_profile.resolution == ResolutionMode::Adaptive {
+                new_profile.adaptive_percent = adaptive_percent.value_as_int() as u32;
+                new_profile.adaptive_max_width =
+                    optional_number(&adaptive_max_width, "Maximum game width")?;
             }
         }
         if mode.uses_gamescope() {
@@ -805,6 +938,11 @@ fn open_config_window(
             }
             new_profile.force_windows_fullscreen = fullscreen.is_active();
             new_profile.force_grab_cursor = grab.is_active();
+            new_profile.cursor_hide_delay = optional_number(&cursor_delay, "Cursor hide delay")?;
+            new_profile.window_mode = WindowMode::ALL[window_mode.selected() as usize];
+            new_profile.scaling_mode = ScalingMode::ALL[scaler.selected() as usize];
+            new_profile.extra_gamescope_args = extra_args.text().trim().to_owned();
+            new_profile.capture_output = capture_output.is_active();
             let (_, fsr, scaling_filter) = filters[filter.selected() as usize];
             new_profile.fsr = fsr;
             new_profile.mangoapp = mangoapp.is_active();
@@ -813,13 +951,7 @@ fn open_config_window(
             new_profile.gamescope_backend = GamescopeBackend::ALL[backend.selected() as usize];
             new_profile.scaling_filter = scaling_filter;
             new_profile.vulkan_device = gpu.text().trim().to_ascii_lowercase();
-            let text = fps.text();
-            if !text.trim().is_empty() {
-                let Ok(limit) = text.trim().parse::<u32>() else {
-                    return Err("Nested refresh rate must be between 1 and 1000".into());
-                };
-                new_profile.fps_limit = Some(limit);
-            }
+            new_profile.fps_limit = optional_number(&fps, "Nested refresh rate")?;
         }
         if mode == ProfileMode::Custom {
             new_profile.custom_template = custom.text().to_string();
@@ -828,6 +960,7 @@ fn open_config_window(
         Ok(new_profile)
     });
 
+    start_monitor_preview(&window, &monitor_preview, read_profile.clone());
     let show = {
         let actions = actions.clone();
         move |work: Box<dyn FnOnce() -> std::io::Result<String> + Send>| {
@@ -897,6 +1030,10 @@ fn open_config_window(
         let show = show.clone();
         move |_| show(Box::new(move || diagnostics::launch_log(appid)))
     });
+    wrapper_log.connect_clicked({
+        let show = show.clone();
+        move |_| show(Box::new(move || diagnostics::wrapper_output(appid)))
+    });
     report.connect_clicked(move |_| show(Box::new(|| Ok(diagnostics::environment_report()))));
 
     let error_label = gtk::Label::builder().xalign(0.0).wrap(true).build();
@@ -911,11 +1048,29 @@ fn open_config_window(
     buttons.append(&cancel);
     buttons.append(&save);
 
-    let scrolled = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .vexpand(true)
-        .child(&root)
-        .build();
+    let tabs = gtk::Stack::new();
+    tabs.set_vexpand(true);
+    tabs.set_hhomogeneous(false);
+    tabs.set_vhomogeneous(false);
+    for (name, title, page) in [
+        ("display", "Display", &root),
+        ("performance", "Performance", &performance),
+        ("input", "Window & input", &input_page),
+        ("steam", "Steam", &steam_page),
+        ("diagnostics", "Diagnostics", &diagnostic_page),
+    ] {
+        let scrolled = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(page)
+            .build();
+        tabs.add_titled(&scrolled, Some(name), title);
+    }
+    let switcher = gtk::StackSwitcher::new();
+    switcher.set_stack(Some(&tabs));
+    switcher.set_halign(gtk::Align::Center);
+    switcher.set_margin_top(10);
+    switcher.set_margin_bottom(6);
     let footer = gtk::Box::new(gtk::Orientation::Vertical, 8);
     footer.set_margin_top(12);
     footer.set_margin_bottom(12);
@@ -924,7 +1079,9 @@ fn open_config_window(
     footer.append(&error_label);
     footer.append(&buttons);
     let layout = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    layout.append(&scrolled);
+    layout.append(&switcher);
+    layout.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    layout.append(&tabs);
     layout.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     layout.append(&footer);
     window.set_child(Some(&layout));
@@ -1021,6 +1178,7 @@ fn resolution_summary(profile: &GameProfile) -> String {
     }
     match profile.resolution {
         ResolutionMode::ActiveMonitor => "Active monitor".to_string(),
+        ResolutionMode::Adaptive => format!("Adaptive ({}%)", profile.adaptive_percent),
         ResolutionMode::Custom => match (profile.width, profile.height) {
             (Some(width), Some(height)) => format!("{width}×{height}"),
             _ => "Custom resolution".to_string(),
@@ -1028,18 +1186,145 @@ fn resolution_summary(profile: &GameProfile) -> String {
     }
 }
 
+fn settings_page() -> gtk::Box {
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    page.set_margin_top(16);
+    page.set_margin_bottom(16);
+    page.set_margin_start(18);
+    page.set_margin_end(18);
+    page
+}
+
+fn setting_row(title: &str, widget: &impl IsA<gtk::Widget>, tooltip: &str) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let heading = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+    let label = gtk::Label::builder()
+        .label(title)
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    label.set_width_chars(22);
+    label.set_tooltip_text(Some(tooltip));
+    let info = gtk::Image::from_icon_name("dialog-information-symbolic");
+    info.set_tooltip_text(Some(tooltip));
+    info.add_css_class("dim-label");
+    heading.append(&label);
+    heading.append(&info);
+    heading.set_valign(gtk::Align::Center);
+    widget.set_hexpand(true);
+    widget.set_tooltip_text(Some(tooltip));
+    row.append(&heading);
+    row.append(widget);
+    row
+}
+
+fn toggle_row(toggle: &gtk::CheckButton, tooltip: &str) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let info = gtk::Image::from_icon_name("dialog-information-symbolic");
+    info.set_tooltip_text(Some(tooltip));
+    info.add_css_class("dim-label");
+    toggle.set_tooltip_text(Some(tooltip));
+    row.append(toggle);
+    row.append(&info);
+    row
+}
+
+fn optional_number(entry: &gtk::Entry, name: &str) -> Result<Option<u32>, String> {
+    let text = entry.text();
+    if text.trim().is_empty() {
+        Ok(None)
+    } else {
+        text.trim()
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| format!("{name} must be a non-negative whole number"))
+    }
+}
+
+fn start_monitor_preview(
+    window: &gtk::Window,
+    label: &gtk::Label,
+    read_profile: Rc<impl Fn() -> Result<GameProfile, String> + 'static>,
+) {
+    use gtk::glib::{self, ControlFlow};
+    let label = label.downgrade();
+    let window = window.downgrade();
+    let busy = Rc::new(Cell::new(false));
+    let tick = move || {
+        let Some(window) = window.upgrade() else {
+            return ControlFlow::Break;
+        };
+        if !window.is_visible() {
+            return ControlFlow::Break;
+        }
+        let Some(label) = label.upgrade() else {
+            return ControlFlow::Break;
+        };
+        if busy.replace(true) {
+            return ControlFlow::Continue;
+        }
+        let busy = busy.clone();
+        let label = label.downgrade();
+        let read_profile = read_profile.clone();
+        run_background(
+            || {
+                let session = compositor::active()
+                    .ok_or_else(|| std::io::Error::other("No supported compositor IPC"))?;
+                let target = session.focused_target()?;
+                let output = session.outputs().ok().and_then(|outputs| {
+                    outputs
+                        .into_iter()
+                        .find(|output| output.name == target.monitor)
+                });
+                Ok((target, output))
+            },
+            move |result| {
+                busy.set(false);
+                let Some(label) = label.upgrade() else {
+                    return;
+                };
+                let text = match result {
+                    Ok((target, output)) => {
+                        let size = output
+                            .as_ref()
+                            .map(|output| output.physical)
+                            .or(target.size);
+                        let display = output.map_or_else(
+                            || describe_target(&target),
+                            |output| output.description(),
+                        );
+                        match read_profile().and_then(|profile| {
+                            profile
+                                .resolve_sizes(size)
+                                .map_err(|error| error.to_string())
+                        }) {
+                            Ok(sizes) => {
+                                let mut text = format!("Focused: {display}");
+                                if let Some((width, height)) = sizes.game {
+                                    text.push_str(&format!("\nGame: {width}×{height}"));
+                                }
+                                if let Some((width, height)) = sizes.output {
+                                    text.push_str(&format!(" · Output: {width}×{height}"));
+                                }
+                                text
+                            }
+                            Err(error) => format!("Focused: {display}\n{error}"),
+                        }
+                    }
+                    Err(error) => format!("Monitor unavailable: {error}"),
+                };
+                label.set_text(&text);
+            },
+        );
+        ControlFlow::Continue
+    };
+    glib::timeout_add_local(Duration::from_secs(2), tick);
+}
+
 fn section_heading(title: &str) -> gtk::Label {
     let label = gtk::Label::builder().label(title).xalign(0.0).build();
     label.add_css_class("heading");
     label
-}
-
-fn labelled(label: &str, widget: &impl IsA<gtk::Widget>) -> gtk::Box {
-    let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    let label = gtk::Label::builder().label(label).xalign(0.0).build();
-    row.append(&label);
-    row.append(widget);
-    row
 }
 
 fn hint(text: &str) -> gtk::Label {
