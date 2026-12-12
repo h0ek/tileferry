@@ -174,10 +174,16 @@ pub enum WindowMode {
     Fullscreen,
     Borderless,
     Windowed,
+    CompositorFullscreen,
 }
 
 impl WindowMode {
-    pub const ALL: [Self; 3] = [Self::Fullscreen, Self::Borderless, Self::Windowed];
+    pub const ALL: [Self; 4] = [
+        Self::Fullscreen,
+        Self::Borderless,
+        Self::Windowed,
+        Self::CompositorFullscreen,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -274,6 +280,126 @@ impl Default for GameProfile {
 }
 
 impl GameProfile {
+    pub fn setup_summary(&self) -> String {
+        let defaults = Self::default();
+        let mut lines = vec![format!(
+            "Launch mode: {}",
+            match self.profile {
+                ProfileMode::Default => "Steam default",
+                ProfileMode::Gamescope => "Gamescope",
+                ProfileMode::GamescopeUnity => "Gamescope + legacy Unity",
+                ProfileMode::Custom => "Custom command",
+            }
+        )];
+        if self.profile == ProfileMode::Default {
+            if self != &defaults {
+                lines.push("Other settings are retained but inactive.".into());
+            }
+            return lines.join("\n");
+        }
+        if self.uses_game_resolution() && self.resolution != defaults.resolution {
+            let description = match self.resolution {
+                ResolutionMode::ActiveMonitor => "Active monitor".into(),
+                ResolutionMode::Custom => format!(
+                    "{} × {}",
+                    self.width.unwrap_or_default(),
+                    self.height.unwrap_or_default()
+                ),
+                ResolutionMode::Adaptive => {
+                    let mut text = format!("Adaptive {}%", self.adaptive_percent);
+                    if let Some(width) = self.adaptive_max_width {
+                        text.push_str(&format!(", max width {width}"));
+                    }
+                    text
+                }
+            };
+            lines.push(format!("Game resolution: {description}"));
+        }
+        if self.profile == ProfileMode::Custom {
+            if self.custom_template != defaults.custom_template {
+                lines.push("Custom command configured".into());
+            }
+        } else if self.profile.uses_gamescope() {
+            if self.output_resolution != defaults.output_resolution {
+                let description = match self.output_resolution {
+                    OutputResolution::MatchGame => "Match internal resolution".into(),
+                    OutputResolution::ActiveMonitor => "Active monitor".into(),
+                    OutputResolution::Custom => format!(
+                        "{} × {}",
+                        self.output_width.unwrap_or_default(),
+                        self.output_height.unwrap_or_default()
+                    ),
+                };
+                lines.push(format!("Output resolution: {description}"));
+            }
+            if self.fsr {
+                lines.push("Scaling filter: FSR".into());
+            } else if let Some(filter) = self.scaling_filter.argument() {
+                lines.push(format!("Scaling filter: {}", filter.to_uppercase()));
+            }
+            if let Some(mode) = self.scaling_mode.argument() {
+                lines.push(format!("Scaling mode: {mode}"));
+            }
+            if self.window_mode != defaults.window_mode {
+                let mode = match self.window_mode {
+                    WindowMode::Fullscreen => "Fullscreen",
+                    WindowMode::Borderless => "Borderless",
+                    WindowMode::Windowed => "Windowed",
+                    WindowMode::CompositorFullscreen => "Compositor fullscreen",
+                };
+                lines.push(format!("Gamescope window: {mode}"));
+            }
+            if let Some(backend) = self.gamescope_backend.argument() {
+                lines.push(format!(
+                    "Backend: {}",
+                    if backend == "sdl" { "SDL" } else { "Wayland" }
+                ));
+            }
+            for (name, value, default) in [
+                (
+                    "Force game windows fullscreen",
+                    self.force_windows_fullscreen,
+                    defaults.force_windows_fullscreen,
+                ),
+                (
+                    "Force cursor grab",
+                    self.force_grab_cursor,
+                    defaults.force_grab_cursor,
+                ),
+                ("GameMode", self.gamemode, defaults.gamemode),
+                ("MangoHud overlay", self.mangoapp, defaults.mangoapp),
+                (
+                    "Capture wrapper output",
+                    self.capture_output,
+                    defaults.capture_output,
+                ),
+            ] {
+                if value != default {
+                    lines.push(format!("{name}: {}", if value { "On" } else { "Off" }));
+                }
+            }
+            if let Some(delay) = self.cursor_hide_delay {
+                lines.push(format!("Cursor hide delay: {delay} ms"));
+            }
+            if let Some(refresh) = self.fps_limit {
+                lines.push(format!("Nested refresh: {refresh} Hz"));
+            }
+            if !self.vulkan_device.is_empty() {
+                lines.push(format!("Vulkan device: {}", self.vulkan_device));
+            }
+            if !self.extra_gamescope_args.is_empty() {
+                lines.push("Additional Gamescope arguments configured".into());
+            }
+            if self.skip_gamescope {
+                lines.push("Gamescope bypass enabled (settings retained)".into());
+            }
+        }
+        if lines.len() == 1 {
+            lines.push("All other applicable settings use defaults.".into());
+        }
+        lines.join("\n")
+    }
+
     pub fn bypass_gamescope(&self) -> bool {
         self.profile.uses_gamescope() && self.skip_gamescope
     }
@@ -556,11 +682,39 @@ pub fn parse_custom_template(text: &str) -> io::Result<(Vec<String>, usize)> {
 
 const CONFIG_SCHEMA: u32 = 1;
 
+pub type NamedSetups = BTreeMap<String, GameProfile>;
+pub const MAX_SETUPS: usize = 64;
+
+pub fn validate_setup_name(name: &str) -> io::Result<()> {
+    if name.is_empty()
+        || name.trim() != name
+        || name.chars().count() > 80
+        || name.chars().any(char::is_control)
+    {
+        return Err(io::Error::other(
+            "Setup name must contain 1–80 printable characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_setups(setups: &NamedSetups) -> io::Result<()> {
+    if setups.len() > MAX_SETUPS {
+        return Err(io::Error::other("A game can have up to 64 saved setups"));
+    }
+    for (name, profile) in setups {
+        validate_setup_name(name)?;
+        profile.validate()?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     schema_version: u32,
     pub games: BTreeMap<String, GameProfile>,
+    setups: BTreeMap<String, NamedSetups>,
 }
 
 impl Default for Config {
@@ -568,6 +722,7 @@ impl Default for Config {
         Self {
             schema_version: CONFIG_SCHEMA,
             games: BTreeMap::new(),
+            setups: BTreeMap::new(),
         }
     }
 }
@@ -609,7 +764,41 @@ impl Config {
     }
 
     fn update_profile_at(path: &Path, appid: u32, profile: GameProfile) -> io::Result<Self> {
+        Self::update_game_at(path, appid, profile, None)
+    }
+
+    pub fn setups_for(&self, appid: u32) -> NamedSetups {
+        self.setups
+            .get(&appid.to_string())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn update_game(
+        appid: u32,
+        profile: GameProfile,
+        previous_profile: &GameProfile,
+        previous_setups: &NamedSetups,
+        setups: &NamedSetups,
+    ) -> io::Result<Self> {
+        Self::update_game_at(
+            &config_path()?,
+            appid,
+            profile,
+            Some((previous_profile, previous_setups, setups)),
+        )
+    }
+
+    fn update_game_at(
+        path: &Path,
+        appid: u32,
+        profile: GameProfile,
+        snapshot: Option<(&GameProfile, &NamedSetups, &NamedSetups)>,
+    ) -> io::Result<Self> {
         profile.validate()?;
+        if let Some((_, _, setups)) = snapshot {
+            validate_setups(setups)?;
+        }
         let parent = path
             .parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid config path"))?;
@@ -633,6 +822,20 @@ impl Config {
             Some(raw) => Self::parse(path, raw)?,
             None => Self::default(),
         };
+        if let Some((previous_profile, previous_setups, setups)) = snapshot {
+            if &config.profile_for(appid) != previous_profile
+                || &config.setups_for(appid) != previous_setups
+            {
+                return Err(io::Error::other(
+                    "This game's configuration changed elsewhere. Reopen TileFerry before saving.",
+                ));
+            }
+            if setups.is_empty() {
+                config.setups.remove(&appid.to_string());
+            } else {
+                config.setups.insert(appid.to_string(), setups.clone());
+            }
+        }
         config.set_profile(appid, profile);
         let data = toml::to_string_pretty(&config)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -729,6 +932,101 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn named_setups_survive_active_profile_changes_and_are_isolated() {
+        let dir = test_dir();
+        let path = dir.join("config.toml");
+        let original = GameProfile::default();
+        let known_good = GameProfile {
+            profile: ProfileMode::Gamescope,
+            window_mode: WindowMode::CompositorFullscreen,
+            force_grab_cursor: true,
+            ..GameProfile::default()
+        };
+        let empty = NamedSetups::new();
+        let setups = NamedSetups::from([("Working".into(), known_good.clone())]);
+        Config::update_game_at(
+            &path,
+            100,
+            known_good.clone(),
+            Some((&original, &empty, &setups)),
+        )
+        .unwrap();
+        let mut disabled = known_good.clone();
+        disabled.profile = ProfileMode::Default;
+        Config::update_game_at(
+            &path,
+            100,
+            disabled.clone(),
+            Some((&known_good, &setups, &setups)),
+        )
+        .unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded.profile_for(100), disabled);
+        assert_eq!(loaded.setups_for(100), setups);
+        assert!(loaded.setups_for(200).is_empty());
+        assert!(
+            Config::update_game_at(
+                &path,
+                100,
+                original.clone(),
+                Some((&known_good, &setups, &empty))
+            )
+            .is_err()
+        );
+        Config::update_game_at(
+            &path,
+            100,
+            disabled.clone(),
+            Some((&disabled, &setups, &empty)),
+        )
+        .unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded.profile_for(100), disabled);
+        assert!(loaded.setups_for(100).is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn setup_summary_reports_only_applicable_changes() {
+        let mut profile = GameProfile {
+            profile: ProfileMode::Gamescope,
+            resolution: ResolutionMode::Adaptive,
+            adaptive_percent: 75,
+            adaptive_max_width: Some(1920),
+            window_mode: WindowMode::CompositorFullscreen,
+            force_grab_cursor: true,
+            force_windows_fullscreen: false,
+            fsr: true,
+            ..GameProfile::default()
+        };
+        let summary = profile.setup_summary();
+        assert!(summary.contains("Adaptive 75%, max width 1920"));
+        assert!(summary.contains("Compositor fullscreen"));
+        assert!(summary.contains("Force game windows fullscreen: Off"));
+        assert!(summary.contains("Force cursor grab: On"));
+        assert!(summary.contains("Scaling filter: FSR"));
+        assert!(!summary.contains("GameMode"));
+        profile.profile = ProfileMode::Default;
+        let summary = profile.setup_summary();
+        assert!(summary.contains("retained but inactive"));
+        assert!(!summary.contains("Adaptive"));
+    }
+
+    #[test]
+    fn legacy_config_has_no_named_setups() {
+        let loaded = Config::parse(
+            Path::new("config.toml"),
+            "schema_version = 1\n[games.100]\nprofile = \"gamescope\"\n",
+        )
+        .unwrap();
+        assert_eq!(loaded.profile_for(100).profile, ProfileMode::Gamescope);
+        assert!(loaded.setups_for(100).is_empty());
+        assert!(validate_setup_name(" good ").is_err());
+        assert!(validate_setup_name("bad\nname").is_err());
+        assert!(validate_setup_name("Dock / FSR").is_ok());
     }
 
     #[test]

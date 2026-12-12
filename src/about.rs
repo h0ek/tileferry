@@ -106,7 +106,7 @@ pub fn show(parent: &adw::ApplicationWindow) {
         "GitHub",
     ));
     if managed_executable() {
-        add_updater(&content);
+        add_updater(&content, &window);
     }
     window.set_child(Some(&content));
     window.present();
@@ -146,8 +146,33 @@ fn updater(args: &[&str]) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn add_updater(content: &gtk::Box) {
-    use std::cell::RefCell;
+fn restart_updated() -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+
+    let root = install_root()
+        .ok_or_else(|| std::io::Error::other("TileFerry installation directory is unavailable"))?;
+    let releases = root.join("releases").canonicalize()?;
+    let executable = root.join("current/tileferry").canonicalize()?;
+    let release = executable
+        .parent()
+        .ok_or_else(|| std::io::Error::other("Invalid installed executable"))?;
+    if release.parent() != Some(releases.as_path())
+        || !release
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("release-"))
+        || executable.file_name().and_then(|name| name.to_str()) != Some("tileferry")
+        || executable == std::env::current_exe()?
+    {
+        return Err(std::io::Error::other(
+            "Cannot identify a different installed TileFerry executable",
+        ));
+    }
+    Err(std::process::Command::new(executable).exec())
+}
+
+fn add_updater(content: &gtk::Box, window: &gtk::Window) {
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     let status = gtk::Label::builder().wrap(true).max_width_chars(38).build();
@@ -155,6 +180,17 @@ fn add_updater(content: &gtk::Box) {
     let install = gtk::Button::with_label("Download and install");
     install.set_visible(false);
     let version = Rc::new(RefCell::new(None::<String>));
+    let installing = Rc::new(Cell::new(false));
+    window.connect_close_request({
+        let installing = installing.clone();
+        move |_| {
+            if installing.get() {
+                gtk::glib::Propagation::Stop
+            } else {
+                gtk::glib::Propagation::Proceed
+            }
+        }
+    });
     check.connect_clicked({
         let status = status.clone();
         let install = install.downgrade();
@@ -208,15 +244,18 @@ fn add_updater(content: &gtk::Box) {
             let (Some(check), Some(version)) = (check.upgrade(), version.borrow().clone()) else {
                 return;
             };
+            installing.set(true);
             check.set_sensitive(false);
             button.set_sensitive(false);
             status.set_text("Downloading and verifying the release…");
             let check = check.downgrade();
             let install = button.downgrade();
             let status = status.downgrade();
+            let installing = installing.clone();
             super::run_background(
                 move || updater(&["update", &version]),
                 move |result| {
+                    installing.set(false);
                     let (Some(check), Some(install), Some(status)) =
                         (check.upgrade(), install.upgrade(), status.upgrade())
                     else {
@@ -227,9 +266,16 @@ fn add_updater(content: &gtk::Box) {
                     match result {
                         Ok(installed) => {
                             install.set_visible(false);
-                            status.set_text(&format!(
-                                "TileFerry {installed} installed. Reopen the app to use it."
-                            ));
+                            if installed == env!("CARGO_PKG_VERSION") {
+                                status.set_text("The installed version is already running.");
+                                return;
+                            }
+                            status.set_text(&format!("TileFerry {installed} installed. Restarting…"));
+                            if let Err(error) = restart_updated() {
+                                status.set_text(&format!(
+                                    "TileFerry {installed} installed. Automatic restart failed ({error}). Close and reopen the app."
+                                ));
+                            }
                         }
                         Err(error) => status.set_text(&error),
                     }

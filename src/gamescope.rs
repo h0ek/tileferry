@@ -75,7 +75,7 @@ pub(crate) fn command(
         WindowMode::Fullscreen => {
             command.arg(require(&["-f", "--fullscreen"])?);
         }
-        WindowMode::Borderless => {
+        WindowMode::Borderless | WindowMode::CompositorFullscreen => {
             command.arg(require(&["-b", "--borderless"])?);
         }
         WindowMode::Windowed => {}

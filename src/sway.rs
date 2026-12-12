@@ -174,6 +174,24 @@ pub(crate) fn window_for_pid(session: &Session, pid: i64) -> io::Result<Option<S
     )
 }
 
+pub(crate) fn fullscreen_window(session: &Session, window: &str, pid: i64) -> io::Result<()> {
+    let id = window.parse::<u64>().map_err(io::Error::other)?;
+    if id == 0 || window_for_pid(session, pid)?.as_deref() != Some(window) {
+        return Err(io::Error::other(
+            "Sway window no longer matches the wrapper PID",
+        ));
+    }
+    let command = format!("[con_id={id}] fullscreen enable");
+    let result: Value = serde_json::from_slice(&query(session, COMMAND, &command)?)?;
+    if result.as_array().is_some_and(|replies| {
+        replies.len() == 1 && replies[0].get("success") == Some(&Value::Bool(true))
+    }) {
+        Ok(())
+    } else {
+        Err(io::Error::other("Sway rejected compositor fullscreen"))
+    }
+}
+
 pub(crate) fn move_window(
     session: &Session,
     window: &str,

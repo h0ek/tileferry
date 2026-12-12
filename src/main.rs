@@ -9,8 +9,8 @@ use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use tileferry::config::{
-    Config, GameProfile, GamescopeBackend, OutputResolution, ProfileMode, ResolutionMode,
-    ScalingFilter, ScalingMode, WindowMode,
+    Config, GameProfile, GamescopeBackend, MAX_SETUPS, NamedSetups, OutputResolution, ProfileMode,
+    ResolutionMode, ScalingFilter, ScalingMode, WindowMode, validate_setup_name,
 };
 use tileferry::runner::{LaunchRequest, LaunchState};
 use tileferry::{compositor, diagnostics, runner, steam};
@@ -531,6 +531,9 @@ fn open_config_window(
     state: Rc<RefCell<AppState>>,
 ) {
     let current = state.borrow().config.profile_for(game.appid);
+    let original_profile = current.clone();
+    let original_setups = state.borrow().config.setups_for(game.appid);
+    let setups = Rc::new(RefCell::new(original_setups.clone()));
     let window = gtk::Window::builder()
         .title(format!("Configure {}", game.name))
         .transient_for(parent)
@@ -692,7 +695,12 @@ fn open_config_window(
         .text(&current.vulkan_device)
         .placeholder_text("Automatic · vendor:device")
         .build();
-    let window_mode = gtk::DropDown::from_strings(&["Fullscreen", "Borderless", "Windowed"]);
+    let window_mode = gtk::DropDown::from_strings(&[
+        "Fullscreen",
+        "Borderless",
+        "Windowed",
+        "Compositor fullscreen",
+    ]);
     window_mode.set_selected(
         WindowMode::ALL
             .iter()
@@ -702,7 +710,7 @@ fn open_config_window(
     advanced_options.append(&setting_row(
         "Gamescope window",
         &window_mode,
-        "Controls the outer Gamescope window, not the fullscreen setting of the game itself.",
+        "Compositor fullscreen starts borderless and asks Sway or Lua-enabled Hyprland to fullscreen the matched window. Requires the TileFerry helper.",
     ));
     advanced_options.append(&toggle_row(
         &fullscreen,
@@ -787,7 +795,7 @@ fn open_config_window(
     steam_page.append(&section_heading("Standalone Steam command"));
     let standalone_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
     standalone_box.append(&hint(
-        "Preview the current settings as a fixed Steam Launch Options line. To use it, replace the helper line and launch from Steam. TileFerry’s automatic workspace placement and launch diagnostics require the helper.",
+        "Preview the current settings as a fixed Steam Launch Options line. To use it, replace the helper line and launch from Steam. TileFerry’s automatic workspace placement, compositor fullscreen and launch diagnostics require the helper.",
     ));
     let preview_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let preview = gtk::Button::with_label("Preview resolved command");
@@ -815,10 +823,14 @@ fn open_config_window(
         let dimensions = dimensions.clone();
         let adaptive = adaptive.clone();
         let output_resolution = output_resolution.clone();
+        let launch_mode = profile.downgrade();
         resolution.connect_selected_notify(move |resolution| {
             let mode = ResolutionMode::from_index(resolution.selected());
-            dimensions.set_visible(mode == ResolutionMode::Custom);
-            adaptive.set_visible(mode == ResolutionMode::Adaptive);
+            let non_default = launch_mode
+                .upgrade()
+                .is_some_and(|mode| mode.selected() != ProfileMode::Default.index());
+            dimensions.set_visible(non_default && mode == ResolutionMode::Custom);
+            adaptive.set_visible(non_default && mode == ResolutionMode::Adaptive);
             if mode == ResolutionMode::Adaptive
                 && output_resolution.selected() == OutputResolution::MatchGame.index()
             {
@@ -909,57 +921,119 @@ fn open_config_window(
     tool_box.prepend(&skip_gamescope);
     diagnostic_page.append(&tool_box);
 
+    let apply_profile = {
+        let profile = profile.clone();
+        let resolution = resolution.clone();
+        let adaptive_percent = adaptive_percent.clone();
+        let adaptive_max_width = adaptive_max_width.clone();
+        let width = width.clone();
+        let height = height.clone();
+        let output_resolution = output_resolution.clone();
+        let output_width = output_width.clone();
+        let output_height = output_height.clone();
+        let fullscreen = fullscreen.clone();
+        let grab = grab.clone();
+        let cursor_delay = cursor_delay.clone();
+        let window_mode = window_mode.clone();
+        let scaler = scaler.clone();
+        let extra_args = extra_args.clone();
+        let capture_output = capture_output.clone();
+        let filter = filter.clone();
+        let mangoapp = mangoapp.clone();
+        let skip_gamescope = skip_gamescope.clone();
+        let gamemode = gamemode.clone();
+        let backend = backend.clone();
+        let gpu = gpu.clone();
+        let fps = fps.clone();
+        let custom = custom.clone();
+        move |saved: &GameProfile| {
+            resolution.set_selected(saved.resolution.index());
+            adaptive_percent.set_value(f64::from(saved.adaptive_percent));
+            set_number(&adaptive_max_width, saved.adaptive_max_width);
+            set_number(&width, saved.width);
+            set_number(&height, saved.height);
+            output_resolution.set_selected(saved.output_resolution.index());
+            set_number(&output_width, saved.output_width);
+            set_number(&output_height, saved.output_height);
+            fullscreen.set_active(saved.force_windows_fullscreen);
+            grab.set_active(saved.force_grab_cursor);
+            set_number(&cursor_delay, saved.cursor_hide_delay);
+            window_mode.set_selected(
+                WindowMode::ALL
+                    .iter()
+                    .position(|mode| *mode == saved.window_mode)
+                    .unwrap() as u32,
+            );
+            scaler.set_selected(
+                ScalingMode::ALL
+                    .iter()
+                    .position(|mode| *mode == saved.scaling_mode)
+                    .unwrap() as u32,
+            );
+            extra_args.set_text(&saved.extra_gamescope_args);
+            capture_output.set_active(saved.capture_output);
+            filter.set_selected(
+                filters
+                    .iter()
+                    .position(|(_, fsr, filter)| {
+                        *fsr == saved.fsr && (*fsr || *filter == saved.scaling_filter)
+                    })
+                    .unwrap_or_default() as u32,
+            );
+            mangoapp.set_active(saved.mangoapp);
+            skip_gamescope.set_active(saved.skip_gamescope);
+            gamemode.set_active(saved.gamemode);
+            backend.set_selected(
+                GamescopeBackend::ALL
+                    .iter()
+                    .position(|mode| *mode == saved.gamescope_backend)
+                    .unwrap() as u32,
+            );
+            gpu.set_text(&saved.vulkan_device);
+            set_number(&fps, saved.fps_limit);
+            custom.set_text(&saved.custom_template);
+            profile.set_selected(saved.profile.index());
+        }
+    };
     let read_profile = Rc::new(move || -> Result<GameProfile, String> {
-        let mode = ProfileMode::from_index(profile.selected());
-        let mut new_profile = if mode == ProfileMode::Default {
-            GameProfile::default()
-        } else {
-            current.clone()
+        let (_, fsr, scaling_filter) = filters[filter.selected() as usize];
+        let new_profile = GameProfile {
+            profile: ProfileMode::from_index(profile.selected()),
+            resolution: ResolutionMode::from_index(resolution.selected()),
+            adaptive_percent: adaptive_percent.value_as_int() as u32,
+            adaptive_max_width: optional_number(&adaptive_max_width, "Maximum game width")?,
+            width: optional_number(&width, "Game width")?,
+            height: optional_number(&height, "Game height")?,
+            output_resolution: OutputResolution::from_index(output_resolution.selected()),
+            output_width: optional_number(&output_width, "Output width")?,
+            output_height: optional_number(&output_height, "Output height")?,
+            force_windows_fullscreen: fullscreen.is_active(),
+            force_grab_cursor: grab.is_active(),
+            cursor_hide_delay: optional_number(&cursor_delay, "Cursor hide delay")?,
+            window_mode: WindowMode::ALL[window_mode.selected() as usize],
+            scaling_mode: ScalingMode::ALL[scaler.selected() as usize],
+            extra_gamescope_args: extra_args.text().trim().to_owned(),
+            capture_output: capture_output.is_active(),
+            fsr,
+            fps_limit: optional_number(&fps, "Nested refresh rate")?,
+            mangoapp: mangoapp.is_active(),
+            skip_gamescope: skip_gamescope.is_active(),
+            gamemode: gamemode.is_active(),
+            gamescope_backend: GamescopeBackend::ALL[backend.selected() as usize],
+            scaling_filter,
+            vulkan_device: gpu.text().trim().to_ascii_lowercase(),
+            custom_template: custom.text().to_string(),
         };
-        new_profile.profile = mode;
-        if mode != ProfileMode::Default {
-            new_profile.resolution = ResolutionMode::from_index(resolution.selected());
-            if new_profile.resolution == ResolutionMode::Custom {
-                new_profile.width = width.text().trim().parse().ok();
-                new_profile.height = height.text().trim().parse().ok();
-            }
-            if new_profile.resolution == ResolutionMode::Adaptive {
-                new_profile.adaptive_percent = adaptive_percent.value_as_int() as u32;
-                new_profile.adaptive_max_width =
-                    optional_number(&adaptive_max_width, "Maximum game width")?;
-            }
-        }
-        if mode.uses_gamescope() {
-            new_profile.output_resolution =
-                OutputResolution::from_index(output_resolution.selected());
-            if new_profile.output_resolution == OutputResolution::Custom {
-                new_profile.output_width = output_width.text().trim().parse().ok();
-                new_profile.output_height = output_height.text().trim().parse().ok();
-            }
-            new_profile.force_windows_fullscreen = fullscreen.is_active();
-            new_profile.force_grab_cursor = grab.is_active();
-            new_profile.cursor_hide_delay = optional_number(&cursor_delay, "Cursor hide delay")?;
-            new_profile.window_mode = WindowMode::ALL[window_mode.selected() as usize];
-            new_profile.scaling_mode = ScalingMode::ALL[scaler.selected() as usize];
-            new_profile.extra_gamescope_args = extra_args.text().trim().to_owned();
-            new_profile.capture_output = capture_output.is_active();
-            let (_, fsr, scaling_filter) = filters[filter.selected() as usize];
-            new_profile.fsr = fsr;
-            new_profile.mangoapp = mangoapp.is_active();
-            new_profile.skip_gamescope = skip_gamescope.is_active();
-            new_profile.gamemode = gamemode.is_active();
-            new_profile.gamescope_backend = GamescopeBackend::ALL[backend.selected() as usize];
-            new_profile.scaling_filter = scaling_filter;
-            new_profile.vulkan_device = gpu.text().trim().to_ascii_lowercase();
-            new_profile.fps_limit = optional_number(&fps, "Nested refresh rate")?;
-        }
-        if mode == ProfileMode::Custom {
-            new_profile.custom_template = custom.text().to_string();
-        }
         new_profile.validate().map_err(|error| error.to_string())?;
         Ok(new_profile)
     });
 
+    let setups_page = setup_page(
+        setups.clone(),
+        read_profile.clone(),
+        apply_profile,
+        &original_profile,
+    );
     start_monitor_preview(&window, &monitor_preview, read_profile.clone());
     let show = {
         let actions = actions.clone();
@@ -1057,6 +1131,7 @@ fn open_config_window(
         ("performance", "Performance", &performance),
         ("input", "Window & input", &input_page),
         ("steam", "Steam", &steam_page),
+        ("setups", "Setups", &setups_page),
         ("diagnostics", "Diagnostics", &diagnostic_page),
     ] {
         let scrolled = gtk::ScrolledWindow::builder()
@@ -1115,7 +1190,13 @@ fn open_config_window(
                 show_error(&format!("Cannot save while config is invalid: {error}"));
                 return;
             }
-            match Config::update_profile(appid, new_profile) {
+            match Config::update_game(
+                appid,
+                new_profile,
+                &original_profile,
+                &original_setups,
+                &setups.borrow(),
+            ) {
                 Ok(updated) => state.borrow_mut().config = updated,
                 Err(error) => {
                     show_error(&format!("Cannot save config: {error}"));
@@ -1335,6 +1416,220 @@ fn hint(text: &str) -> gtk::Label {
         .build();
     label.add_css_class("dim-label");
     label
+}
+
+fn set_number(entry: &gtk::Entry, value: Option<u32>) {
+    entry.set_text(&value.map(|number| number.to_string()).unwrap_or_default());
+}
+
+fn setup_page(
+    setups: Rc<RefCell<NamedSetups>>,
+    read: Rc<impl Fn() -> Result<GameProfile, String> + 'static>,
+    apply: impl Fn(&GameProfile) + 'static,
+    active: &GameProfile,
+) -> gtk::Box {
+    let page = settings_page();
+    page.append(&section_heading("Saved setups"));
+    page.append(&hint("Keep named snapshots of this game's settings. Load replaces the current form, not the saved snapshot. Save commits all changes; Cancel discards them."));
+    let model = gtk::StringList::new(&[]);
+    let selected = gtk::DropDown::from_strings(&[]);
+    selected.set_model(Some(&model));
+    page.append(&setting_row(
+        "Saved setup",
+        &selected,
+        "Choose a saved configuration for this game.",
+    ));
+    page.append(&section_heading(
+        "Selected setup · Differences from defaults",
+    ));
+    let summary = hint("No saved setup selected.");
+    summary.set_selectable(true);
+    page.append(&summary);
+    let update_summary = {
+        let model = model.clone();
+        let setups = setups.clone();
+        let summary = summary.downgrade();
+        move |selection: &gtk::DropDown| {
+            if let Some(summary) = summary.upgrade() {
+                let text = if selection.selected() < model.n_items() {
+                    model.string(selection.selected()).and_then(|name| {
+                        setups
+                            .borrow()
+                            .get(name.as_str())
+                            .map(GameProfile::setup_summary)
+                    })
+                } else {
+                    None
+                };
+                summary.set_text(&text.unwrap_or_else(|| "No saved setup selected.".into()));
+            }
+        }
+    };
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let load = gtk::Button::with_label("Load");
+    load.set_tooltip_text(Some("Replace the unsaved form with the selected setup"));
+    let replace = gtk::Button::with_label("Replace selected");
+    replace.set_tooltip_text(Some(
+        "Replace the selected snapshot with the current form when you Save",
+    ));
+    let delete = gtk::Button::with_label("Delete");
+    delete.set_tooltip_text(Some("Remove the selected snapshot when you Save"));
+    delete.add_css_class("destructive-action");
+    for action in [&load, &replace, &delete] {
+        actions.append(action);
+    }
+    page.append(&actions);
+    let name = gtk::Entry::builder()
+        .placeholder_text("e.g. Dock – working")
+        .hexpand(true)
+        .max_length(80)
+        .build();
+    page.append(&setting_row(
+        "New setup name",
+        &name,
+        "Give the current configuration a unique name.",
+    ));
+    let add = gtk::Button::with_label("Save as new setup");
+    add.set_halign(gtk::Align::Start);
+    page.append(&add);
+    let message = hint("");
+    page.append(&message);
+    let refresh = {
+        let model = model.clone();
+        let selected = selected.clone();
+        let setups = setups.clone();
+        let update_summary = update_summary.clone();
+        move |preferred: Option<&str>| {
+            let names: Vec<String> = setups.borrow().keys().cloned().collect();
+            let items: Vec<&str> = names.iter().map(String::as_str).collect();
+            model.splice(0, model.n_items(), &items);
+            let index = preferred.and_then(|name| names.iter().position(|item| item == name));
+            selected.set_selected(
+                index.map_or(if names.is_empty() { u32::MAX } else { 0 }, |i| i as u32),
+            );
+            update_summary(&selected);
+        }
+    };
+    selected.connect_selected_notify({
+        let load = load.downgrade();
+        let replace = replace.downgrade();
+        let delete = delete.downgrade();
+        let update_summary = update_summary.clone();
+        move |selection| {
+            update_summary(selection);
+            let available = selection.selected() != u32::MAX;
+            for action in [&load, &replace, &delete] {
+                if let Some(action) = action.upgrade() {
+                    action.set_sensitive(available);
+                }
+            }
+        }
+    });
+    let matching = setups
+        .borrow()
+        .iter()
+        .find(|(_, profile)| *profile == active)
+        .map(|(name, _)| name.clone());
+    refresh(matching.as_deref());
+    if let Some(name) = matching {
+        message.set_text(&format!("Settings at opening match: {name}"));
+    } else {
+        message.set_text("Settings at opening do not match a saved setup.");
+    }
+    for action in [&load, &replace, &delete] {
+        action.set_sensitive(selected.selected() != u32::MAX);
+    }
+    load.connect_clicked({
+        let setups = setups.clone();
+        let selected = selected.clone();
+        let model = model.clone();
+        let message = message.clone();
+        move |_| {
+            if selected.selected() >= model.n_items() {
+                return;
+            }
+            let Some(name) = model.string(selected.selected()) else {
+                return;
+            };
+            let saved = setups.borrow().get(name.as_str()).cloned();
+            if let Some(saved) = saved {
+                apply(&saved);
+                message.set_text(
+                    "Setup loaded into the form. Click Save to use it for the next launch.",
+                );
+            }
+        }
+    });
+    replace.connect_clicked({
+        let setups = setups.clone();
+        let selected = selected.clone();
+        let model = model.clone();
+        let read = read.clone();
+        let message = message.clone();
+        let update_summary = update_summary.clone();
+        move |_| {
+            if selected.selected() >= model.n_items() {
+                return;
+            }
+            let Some(name) = model.string(selected.selected()) else {
+                return;
+            };
+            match read() {
+                Ok(profile) => {
+                    if let Some(saved) = setups.borrow_mut().get_mut(name.as_str()) {
+                        *saved = profile;
+                        message.set_text("Snapshot replaced in the dialog. Click Save to commit.");
+                    }
+                    update_summary(&selected);
+                }
+                Err(error) => message.set_text(&error),
+            }
+        }
+    });
+    delete.connect_clicked({
+        let setups = setups.clone();
+        let selected = selected.clone();
+        let model = model.clone();
+        let refresh = refresh.clone();
+        let message = message.clone();
+        move |_| {
+            if selected.selected() >= model.n_items() {
+                return;
+            }
+            let Some(name) = model.string(selected.selected()) else {
+                return;
+            };
+            setups.borrow_mut().remove(name.as_str());
+            refresh(None);
+            message.set_text("Setup removed from the dialog. Click Save to commit.");
+        }
+    });
+    add.connect_clicked(move |_| {
+        let name_text = name.text();
+        let setup_name = name_text.trim();
+        if let Err(error) = validate_setup_name(setup_name) {
+            message.set_text(&error.to_string());
+            return;
+        }
+        if setups.borrow().contains_key(setup_name) {
+            message.set_text("This name already exists. Choose another or use Replace selected.");
+            return;
+        }
+        if setups.borrow().len() >= MAX_SETUPS {
+            message.set_text("A game can have up to 64 saved setups.");
+            return;
+        }
+        match read() {
+            Ok(profile) => {
+                setups.borrow_mut().insert(setup_name.to_owned(), profile);
+                refresh(Some(setup_name));
+                name.set_text("");
+                message.set_text("Snapshot created in the dialog. Click Save to commit.");
+            }
+            Err(error) => message.set_text(&error),
+        }
+    });
+    page
 }
 
 fn check(label: &str, active: bool) -> gtk::CheckButton {

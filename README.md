@@ -4,6 +4,12 @@ TileFerry is a GTK4 launcher for native Steam on Sway and Hyprland. It finds
 installed games across Steam libraries and saves settings per Steam AppID.
 Steam handles the game launch and Proton.
 
+## Screenshots
+
+![TileFerry game library](screenshots/game-library.webp)
+
+![TileFerry game configuration](screenshots/game-configuration.webp)
+
 ## Requirements
 
 - Linux with Sway or Hyprland IPC for adaptive profiles. Steam default works
@@ -30,8 +36,9 @@ Open TileFerry from your application menu or run `~/.local/bin/tileferry`.
 If the packaged binaries need newer system libraries, build and install on
 your own system with `./install.sh` from the source checkout.
 
-In **About TileFerry**, choose **Check for updates** and **Download and install**,
-then reopen the app. Installer-managed builds check GitHub for a newer release
+In **About TileFerry**, choose **Check for updates** and **Download and install**.
+The application restarts after a successful update; if restarting fails, close
+and reopen it manually. Installer-managed builds check GitHub for a newer release
 with a verified ZIP for the current architecture. Stable builds follow the
 stable channel. If the About window has no updater, install the new ZIP
 manually. Updates retain your profiles and the Steam helper path.
@@ -57,7 +64,13 @@ still work. Remove those entries before uninstalling with `--remove-helper`.
    it can still find the workspace and identify the window by its PID.
 
 The game configuration is organized into **Display**, **Performance**,
-**Window & input**, **Steam** and **Diagnostics** tabs.
+**Window & input**, **Steam**, **Setups** and **Diagnostics** tabs.
+
+In **Setups**, save a named snapshot of the current form, load it later,
+replace it explicitly or delete it. Snapshots belong to a single Steam AppID.
+The preview lists selected settings that differ from the built-in defaults.
+Click **Save** to commit both the active configuration and setup changes;
+**Cancel** discards them. Switching to Steam default retains Gamescope settings.
 
 In **Display**, choose **Active monitor**, a fixed **Custom** size, or
 **Adaptive** resolution (50–100% of the physical monitor size, optionally capped
@@ -71,10 +84,15 @@ and validated additional Gamescope options. Available flags are checked
 against the installed Gamescope build. **Performance** includes GameMode,
 MangoHud, virtual display refresh and the Gamescope compositor GPU.
 
+**Compositor fullscreen** starts Gamescope in borderless mode, then requests
+fullscreen for its uniquely matched window through Sway IPC or Hyprland Lua IPC.
+If IPC fails, the game keeps running; use your manual fullscreen binding.
+This mode needs the Steam helper.
+
 Use **Standalone Steam command** in the Steam tab to preview and copy a fixed Launch Options
 line based on the current form and monitor. To use it, replace the helper line
-and start from Steam. The fixed line has no automatic workspace placement or
-TileFerry launch diagnostics.
+and start from Steam. The fixed line has no automatic workspace placement,
+compositor fullscreen or TileFerry launch diagnostics.
 
 In **Diagnostics**, **Launch without Gamescope** lets you test a game
 with Steam's original arguments while keeping its Gamescope settings. You can

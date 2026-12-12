@@ -114,6 +114,29 @@ pub(crate) fn window_for_pid(session: &Session, pid: i64) -> io::Result<Option<S
     )
 }
 
+pub(crate) fn fullscreen_window(session: &Session, address: &str, pid: i64) -> io::Result<()> {
+    if !address
+        .strip_prefix("0x")
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || window_for_pid(session, pid)?.as_deref() != Some(address)
+    {
+        return Err(io::Error::other(
+            "Hyprland window no longer matches the wrapper PID",
+        ));
+    }
+    let command = format!(
+        r#"/eval local window = hl.get_window("address:{address}"); assert(window and window.mapped and window.pid == {pid}, "window no longer matches the wrapper PID"); hl.dispatch(hl.dsp.window.fullscreen({{ mode = "fullscreen", action = "set", window = window }}))"#
+    );
+    let reply = request(session, &command)?;
+    if reply.trim_ascii() == b"ok" {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "Hyprland rejected compositor fullscreen; use the manual fullscreen binding if Lua IPC is unavailable",
+        ))
+    }
+}
+
 pub(crate) fn move_window(
     session: &Session,
     address: &str,

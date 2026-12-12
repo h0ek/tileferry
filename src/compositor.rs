@@ -191,6 +191,13 @@ impl Session {
         }
     }
 
+    pub(crate) fn fullscreen_window(&self, window: &str, pid: u32) -> io::Result<()> {
+        match self.kind {
+            Compositor::Hyprland => hyprland::fullscreen_window(self, window, i64::from(pid)),
+            Compositor::Sway => sway::fullscreen_window(self, window, i64::from(pid)),
+        }
+    }
+
     pub(crate) fn move_window(
         &self,
         window: &str,

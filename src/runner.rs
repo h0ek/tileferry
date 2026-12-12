@@ -1,5 +1,7 @@
 use crate::compositor::{self, Session, Target};
-use crate::config::{Config, GameProfile, atomic_write, cache_dir, parse_custom_template};
+use crate::config::{
+    Config, GameProfile, WindowMode, atomic_write, cache_dir, parse_custom_template,
+};
 use crate::{diagnostics, gamescope};
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -330,23 +332,26 @@ fn launch(
     }
     diagnostics::log(appid, &format!("{wrapper} process started"));
 
-    let status = if let Some(target) = target.as_ref()
-        && let Some(workspace) = &target.workspace
-    {
-        match move_child_window(&mut child, session, target, workspace) {
-            Ok(None) => {
-                diagnostics::log(appid, "Wrapper window placed on the captured workspace");
-                child.wait()?
-            }
+    let placement = target.as_ref().and_then(|target| {
+        target
+            .workspace
+            .as_ref()
+            .map(|workspace| (target, workspace))
+    });
+    let fullscreen =
+        profile.profile.uses_gamescope() && profile.window_mode == WindowMode::CompositorFullscreen;
+    let status = if placement.is_some() || fullscreen {
+        match configure_child_window(&mut child, session, placement, fullscreen, appid) {
+            Ok(None) => child.wait()?,
             Ok(Some(status)) => {
                 diagnostics::log(
                     appid,
-                    "Window move skipped: wrapper exited before a window could be matched",
+                    "Window actions skipped: wrapper exited before a window could be matched",
                 );
                 status
             }
             Err(error) => {
-                diagnostics::log(appid, &format!("Window move skipped: {error}"));
+                diagnostics::log(appid, &format!("Window actions skipped: {error}"));
                 child.wait()?
             }
         }
@@ -505,11 +510,12 @@ fn custom_command(
     original_command(&argv)
 }
 
-fn move_child_window(
+fn configure_child_window(
     child: &mut Child,
     session: &Session,
-    target: &Target,
-    workspace: &compositor::Workspace,
+    placement: Option<(&Target, &compositor::Workspace)>,
+    fullscreen: bool,
+    appid: u32,
 ) -> io::Result<Option<ExitStatus>> {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut candidate = None;
@@ -524,7 +530,20 @@ fn move_child_window(
             if let Some(status) = child.try_wait()? {
                 return Ok(Some(status));
             }
-            session.move_window(window, child.id(), target, workspace)?;
+            if let Some((target, workspace)) = placement {
+                session.move_window(window, child.id(), target, workspace)?;
+                diagnostics::log(appid, "Wrapper window placed on the captured workspace");
+            }
+            if fullscreen {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(Some(status));
+                }
+                session.fullscreen_window(window, child.id())?;
+                diagnostics::log(
+                    appid,
+                    "Compositor fullscreen enabled for the wrapper window",
+                );
+            }
             return Ok(None);
         }
         candidate = current;
