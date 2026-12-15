@@ -27,6 +27,8 @@ pub struct LaunchRequest {
     nonce: String,
     session: Session,
     state: LaunchState,
+    #[serde(default)]
+    helper: Option<ProcessIdentity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +40,35 @@ pub enum LaunchState {
     WrapperStarted,
     Finished,
     Failed(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProcessIdentity {
+    pid: u32,
+    start_ticks: u64,
+}
+
+impl ProcessIdentity {
+    fn current() -> io::Result<Self> {
+        let pid = std::process::id();
+        let start_ticks = process_start_ticks(pid)
+            .ok_or_else(|| io::Error::other("Cannot identify the launch helper process"))?;
+        Ok(Self { pid, start_ticks })
+    }
+
+    fn alive(&self) -> bool {
+        process_start_ticks(self.pid) == Some(self.start_ticks)
+    }
+}
+
+fn process_start_ticks(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(") ")?;
+    let mut fields = fields.split_whitespace();
+    if matches!(fields.next()?, "Z" | "X" | "x") {
+        return None;
+    }
+    fields.nth(18)?.parse().ok()
 }
 
 static REQUEST_ID: AtomicU64 = AtomicU64::new(0);
@@ -115,13 +146,25 @@ impl LaunchRequest {
                 REQUEST_ID.fetch_add(1, Ordering::Relaxed)
             ),
             state: LaunchState::Pending,
+            helper: None,
         };
         let path = request_path(&request.session, appid)?;
         let _lock = lock_request(&path)?;
-        if read_request(&path)?.is_some_and(|last| valid_request(&last, appid, &request.session)) {
+        if read_request(&path)?.is_some_and(|last| {
+            valid_request(&last, appid, &request.session)
+                || (last.session == request.session
+                    && last.appid == appid
+                    && matches!(
+                        last.state,
+                        LaunchState::Confirmed
+                            | LaunchState::WrapperStarted
+                            | LaunchState::Passthrough
+                    )
+                    && last.helper.as_ref().is_some_and(ProcessIdentity::alive))
+        }) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "A Steam request for this game is already pending",
+                "A Steam request for this game is already pending or running",
             ));
         }
         request.save(&path)?;
@@ -134,9 +177,28 @@ impl LaunchRequest {
 
     pub fn status(&self) -> io::Result<Option<LaunchState>> {
         let path = request_path(&self.session, self.appid)?;
-        Ok(read_request(&path)?
-            .filter(|request| request.nonce == self.nonce)
-            .map(|request| request.state))
+        let Some(request) = read_request(&path)?.filter(|request| request.nonce == self.nonce)
+        else {
+            return Ok(None);
+        };
+        if matches!(
+            request.state,
+            LaunchState::Confirmed | LaunchState::WrapperStarted | LaunchState::Passthrough
+        ) && request
+            .helper
+            .as_ref()
+            .is_some_and(|helper| !helper.alive())
+        {
+            return Ok(read_request(&path)?
+                .filter(|request| request.nonce == self.nonce)
+                .map(|request| match request.state {
+                    state @ (LaunchState::Finished | LaunchState::Failed(_)) => state,
+                    _ => LaunchState::Failed(
+                        "Launch helper stopped without reporting completion".into(),
+                    ),
+                }));
+        }
+        Ok(Some(request.state))
     }
 
     fn claim(appid: u32, session: &Session) -> io::Result<Option<Self>> {
@@ -145,6 +207,7 @@ impl LaunchRequest {
         if let Some(mut request) = read_request(&path)?
             && valid_request(&request, appid, session)
         {
+            request.helper = Some(ProcessIdentity::current()?);
             request.state = LaunchState::Confirmed;
             request.save(&path)?;
             Ok(Some(request))
@@ -256,11 +319,19 @@ fn launch(
                 "Steam default profile; using Steam command"
             },
         );
-        if let Some(request) = request {
-            request.report(LaunchState::Passthrough);
-        }
         let mut command = original_command(&original)?;
         diagnostics::record_command(appid, &command);
+        if let Some(request) = request {
+            let mut child = command.spawn()?;
+            request.report(LaunchState::WrapperStarted);
+            let status = child.wait()?;
+            request.report(if status.success() {
+                LaunchState::Finished
+            } else {
+                LaunchState::Failed(format!("Steam game command exited with {status}"))
+            });
+            return Ok(status.code().unwrap_or(1));
+        }
         return exec_steam(&mut command);
     }
 
@@ -583,6 +654,14 @@ mod tests {
     }
 
     #[test]
+    fn helper_identity_detects_process_reuse() {
+        let mut identity = ProcessIdentity::current().unwrap();
+        assert!(identity.alive());
+        identity.start_ticks = identity.start_ticks.wrapping_add(1);
+        assert!(!identity.alive());
+    }
+
+    #[test]
     fn request_rejects_future_and_foreign_sessions() {
         let request = LaunchRequest {
             appid: 1,
@@ -591,6 +670,7 @@ mod tests {
             nonce: "nonce".to_string(),
             session: session("/sway.sock", 1),
             state: LaunchState::Pending,
+            helper: None,
         };
         assert!(valid_request(&request, 1, &session("/sway.sock", 1)));
         assert!(!valid_request(&request, 1, &session("/sway-other.sock", 2)));
@@ -622,6 +702,7 @@ mod tests {
             nonce: "unique".to_string(),
             session: session("/sway.sock", 1),
             state: LaunchState::Pending,
+            helper: None,
         };
         let restored: LaunchRequest =
             serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();

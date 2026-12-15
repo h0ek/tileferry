@@ -101,6 +101,29 @@ scales and physical sizes. Optional wrapper output capture retains a rolling
 fragment of up to 128 KiB per stream for each game in the private TileFerry
 state directory. Review commands and logs before sharing.
 
+## Application settings
+
+Open **Settings** from the main window or the system tray. TileFerry supports
+StatusNotifierItem trays such as Waybar's `tray` module. You can hide the window
+when a game starts, restore it when the last tracked game exits (or keep it in
+the tray), close the window to the tray, or start TileFerry in the tray. If the
+tray host is unavailable, the window stays visible; if the host disappears
+while hidden, the window is restored. The tray menu can show the window, open
+Settings, display the tracked game status, or quit TileFerry. Opening TileFerry
+again activates the existing instance on the session bus.
+
+Automatic game hiding and restoration require `tileferry-run` in Steam Launch
+Options, including when using the Steam default profile. TileFerry tracks game
+commands started through its Play button and the helper, not Steam's client
+process or games started elsewhere. If the helper does not confirm the launch,
+TileFerry stays visible. A game or wrapper that detaches from its launch command
+may not have an accurately tracked lifetime. The application does not stop
+running games when it quits.
+
+**Launch Steam silently** passes `-silent` to native Steam. Steam still runs
+and handles Proton, downloads and authentication; existing Steam windows and
+required dialogs may remain visible.
+
 ## Package a release
 
 Run `./package-release.sh` on Linux. It builds both binaries with the lockfile

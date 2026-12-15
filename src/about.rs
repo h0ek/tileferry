@@ -147,8 +147,6 @@ fn updater(args: &[&str]) -> std::io::Result<String> {
 }
 
 fn restart_updated() -> std::io::Result<()> {
-    use std::os::unix::process::CommandExt;
-
     let root = install_root()
         .ok_or_else(|| std::io::Error::other("TileFerry installation directory is unavailable"))?;
     let releases = root.join("releases").canonicalize()?;
@@ -168,7 +166,7 @@ fn restart_updated() -> std::io::Result<()> {
             "Cannot identify a different installed TileFerry executable",
         ));
     }
-    Err(std::process::Command::new(executable).exec())
+    super::restart_after_exit(executable)
 }
 
 fn add_updater(content: &gtk::Box, window: &gtk::Window) {

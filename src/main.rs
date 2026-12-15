@@ -1,4 +1,5 @@
 mod about;
+mod tray;
 
 use adw::prelude::*;
 use gtk::gdk;
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
+use tileferry::config::ApplicationSettings;
 use tileferry::config::{
     Config, GameProfile, GamescopeBackend, MAX_SETUPS, NamedSetups, OutputResolution, ProfileMode,
     ResolutionMode, ScalingFilter, ScalingMode, WindowMode, validate_setup_name,
@@ -54,6 +56,7 @@ struct AppState {
     config: Config,
     config_error: Option<String>,
     latest_launch: Rc<Cell<u64>>,
+    tray: Rc<tray::Tray>,
 }
 
 fn main() -> gtk::glib::ExitCode {
@@ -64,18 +67,39 @@ fn main() -> gtk::glib::ExitCode {
         println!("tileferry {}", env!("CARGO_PKG_VERSION"));
         return gtk::glib::ExitCode::SUCCESS;
     }
-    let app = adw::Application::builder()
-        .application_id(APP_ID)
-        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
-        .build();
+    let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_activate(|app| {
-        if let Some(window) = app.active_window() {
-            window.present();
+        if app
+            .windows()
+            .iter()
+            .any(|window| window.is::<adw::ApplicationWindow>())
+        {
+            app.activate_action("show", None);
         } else {
             build_ui(app);
         }
     });
-    app.run()
+    let code = app.run();
+    drop(app);
+    if let Some(executable) = RESTART.with(|pending| pending.borrow_mut().take()) {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new(executable).exec();
+        eprintln!("Cannot restart TileFerry: {error}");
+        return gtk::glib::ExitCode::FAILURE;
+    }
+    code
+}
+
+thread_local! {
+    static RESTART: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+fn restart_after_exit(executable: PathBuf) -> std::io::Result<()> {
+    let app = gtk::gio::Application::default()
+        .ok_or_else(|| std::io::Error::other("TileFerry application is unavailable"))?;
+    RESTART.with(|pending| pending.replace(Some(executable)));
+    app.quit();
+    Ok(())
 }
 
 fn build_ui(app: &adw::Application) {
@@ -83,13 +107,6 @@ fn build_ui(app: &adw::Application) {
         Ok(config) => (config, None),
         Err(error) => (Config::default(), Some(error.to_string())),
     };
-    let state = Rc::new(RefCell::new(AppState {
-        games: Vec::new(),
-        config,
-        config_error,
-        latest_launch: Rc::new(Cell::new(0)),
-    }));
-
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("TileFerry")
@@ -97,6 +114,44 @@ fn build_ui(app: &adw::Application) {
         .default_width(980)
         .default_height(720)
         .build();
+
+    let tray = tray::Tray::new(&window, config.application);
+    let state = Rc::new(RefCell::new(AppState {
+        games: Vec::new(),
+        config,
+        config_error,
+        latest_launch: Rc::new(Cell::new(0)),
+        tray: tray.clone(),
+    }));
+
+    let show_action = gtk::gio::SimpleAction::new("show", None);
+    show_action.connect_activate({
+        let tray = tray.clone();
+        move |_, _| tray.show()
+    });
+    app.add_action(&show_action);
+    let settings_action = gtk::gio::SimpleAction::new("settings", None);
+    settings_action.connect_activate({
+        let parent = window.downgrade();
+        let state = state.clone();
+        move |_, _| {
+            if let Some(parent) = parent.upgrade() {
+                state.borrow().tray.show();
+                open_settings(&parent, state.clone());
+            }
+        }
+    });
+    app.add_action(&settings_action);
+    window.connect_close_request({
+        let tray = tray.clone();
+        move |_| {
+            if tray.close_to_tray() {
+                gtk::glib::Propagation::Stop
+            } else {
+                gtk::glib::Propagation::Proceed
+            }
+        }
+    });
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let header = adw::HeaderBar::new();
@@ -112,6 +167,10 @@ fn build_ui(app: &adw::Application) {
         }
     });
     header.pack_end(&info);
+    let settings = gtk::Button::from_icon_name("emblem-system-symbolic");
+    settings.set_tooltip_text(Some("Settings"));
+    settings.set_action_name(Some("app.settings"));
+    header.pack_end(&settings);
     root.append(&header);
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -227,6 +286,7 @@ fn build_ui(app: &adw::Application) {
                                     Ok(config) => (config, None),
                                     Err(error) => (Config::default(), Some(error.to_string())),
                                 };
+                                state.tray.set_settings(state.config.application);
                             }
                             monitor_label.set_text(&target);
                             if let Some(error) = &state.borrow().config_error {
@@ -248,6 +308,7 @@ fn build_ui(app: &adw::Application) {
     }
 
     window.present();
+    tray.start();
 }
 
 fn render_games(
@@ -327,6 +388,7 @@ fn render_games(
                     &status,
                     &state.latest_launch,
                     expect_helper,
+                    state.tray.clone(),
                 );
             });
         }
@@ -353,6 +415,7 @@ fn start_launch(
     status: &gtk::Label,
     latest: &Rc<Cell<u64>>,
     expect_helper: bool,
+    tray: Rc<tray::Tray>,
 ) {
     let serial = latest.get().wrapping_add(1);
     latest.set(serial);
@@ -360,9 +423,11 @@ fn start_launch(
     let status = status.downgrade();
     let latest = latest.clone();
     let name = name.to_owned();
+    let settings = tray.settings();
+    let track_helper = expect_helper || settings.hide_on_launch;
     run_background(
         move || {
-            let request = expect_helper
+            let request = track_helper
                 .then(compositor::active)
                 .flatten()
                 .map(|session| LaunchRequest::write(appid, session))
@@ -372,7 +437,7 @@ fn start_launch(
                     diagnostics::log(appid, &reason);
                     std::io::Error::other(reason)
                 })?;
-            let steam_result = steam::launch(appid).map_err(|error| {
+            let steam_result = steam::launch(appid, settings.silent_steam).map_err(|error| {
                 let reason = format!("Cannot run native Steam ({error})");
                 if let Some(request) = &request {
                     let _ = request.cancel_if_pending(&reason);
@@ -385,7 +450,7 @@ fn start_launch(
             Ok((request, steam_result))
         },
         move |result| {
-            let Some(status) = status.upgrade().filter(|_| latest.get() == serial) else {
+            let Some(status) = status.upgrade() else {
                 return;
             };
             match result {
@@ -396,47 +461,83 @@ fn start_launch(
                             .as_ref()
                             .map(|target| format!(" · {}", describe_target(target)))
                             .unwrap_or_default(),
-                        None if expect_helper =>
-                            " · No Sway or Hyprland IPC. The helper will pass through Steam’s command.".into(),
+                        None if track_helper => {
+                            " · No supported compositor IPC; automatic tray hiding unavailable."
+                                .into()
+                        }
                         None => String::new(),
                     };
-                    status.set_text(&format!("{name} · Request sent to Steam{detail}"));
-                    watch_launch(appid, &name, &status, &latest, request, steam_result);
+                    if latest.get() == serial {
+                        status.set_text(&format!("{name} · Request sent to Steam{detail}"));
+                    }
+                    watch_launch(LaunchWatch {
+                        appid,
+                        serial,
+                        name,
+                        status: status.downgrade(),
+                        latest,
+                        request,
+                        steam_result,
+                        tray,
+                    });
                 }
-                Err(error) => status.set_text(&format!("{name} · {error}")),
+                Err(error) if latest.get() == serial => {
+                    status.set_text(&format!("{name} · {error}"))
+                }
+                Err(_) => {}
             }
         },
     );
 }
 
-fn watch_launch(
+struct LaunchWatch {
     appid: u32,
-    name: &str,
-    status: &gtk::Label,
-    latest: &Rc<Cell<u64>>,
+    serial: u64,
+    name: String,
+    status: gtk::glib::WeakRef<gtk::Label>,
+    latest: Rc<Cell<u64>>,
     request: Option<LaunchRequest>,
     steam_result: Receiver<std::io::Result<std::process::ExitStatus>>,
-) {
+    tray: Rc<tray::Tray>,
+}
+
+fn watch_launch(watch: LaunchWatch) {
     use gtk::glib::{self, ControlFlow};
-    let serial = latest.get();
-    let status = status.downgrade();
-    let name = name.to_owned();
-    let latest = latest.clone();
+    let LaunchWatch {
+        appid,
+        serial,
+        name,
+        status,
+        latest,
+        request,
+        steam_result,
+        tray,
+    } = watch;
     let started = Instant::now();
     let mut previous = LaunchState::Pending;
     let mut direct_at = None;
     glib::timeout_add_local(Duration::from_millis(300), move || {
-        let Some(status) = status.upgrade().filter(|_| latest.get() == serial) else {
-            return ControlFlow::Break;
+        let report = |message: &str| {
+            if latest.get() == serial
+                && let Some(status) = status.upgrade()
+            {
+                status.set_text(&format!("{name} · {message}"));
+            }
         };
-        let report = |message: &str| status.set_text(&format!("{name} · {message}"));
+        let finish = |failed| {
+            tray.game_finished(serial, failed);
+            ControlFlow::Break
+        };
         let current = match request.as_ref().map(LaunchRequest::status).transpose() {
             Ok(Some(Some(state))) => state,
             Ok(None) => LaunchState::Pending,
-            Ok(Some(None)) => return ControlFlow::Break,
+            Ok(Some(None)) => {
+                report("Launch request was replaced or removed");
+                return finish(true);
+            }
             Err(error) => {
                 report(&format!("Cannot read helper status ({error})"));
-                return ControlFlow::Break;
+                return finish(true);
             }
         };
 
@@ -454,16 +555,16 @@ fn watch_launch(
                 if let Some(request) = &request {
                     if request.cancel_if_pending(&reason).unwrap_or(false) {
                         report(&reason);
-                        return ControlFlow::Break;
+                        return finish(true);
                     }
                 } else {
                     diagnostics::log(appid, &reason);
                     report(&reason);
-                    return ControlFlow::Break;
+                    return finish(true);
                 }
             }
             if request.is_none() {
-                return ControlFlow::Break;
+                return finish(false);
             }
         }
 
@@ -473,18 +574,21 @@ fn watch_launch(
                 LaunchState::Confirmed => report("Helper confirmed the request"),
                 LaunchState::Passthrough => {
                     report(
-                        "Helper confirmed the request and is passing it to Steam’s game command",
+                        "Older helper is passing through Steam’s game command; exit tracking unavailable",
                     );
                     direct_at = Some(Instant::now());
                 }
-                LaunchState::WrapperStarted => report("Helper confirmed and started the wrapper"),
+                LaunchState::WrapperStarted => {
+                    report("Helper confirmed and started the game command");
+                    tray.game_started(serial, &name);
+                }
                 LaunchState::Finished => {
-                    report("Helper confirmed the request and the wrapper exited successfully");
-                    return ControlFlow::Break;
+                    report("Game command exited successfully");
+                    return finish(false);
                 }
                 LaunchState::Failed(reason) => {
                     report(&format!("Helper reported an error. {reason}"));
-                    return ControlFlow::Break;
+                    return finish(true);
                 }
             }
             previous = current;
@@ -493,33 +597,143 @@ fn watch_launch(
         if started.elapsed() >= runner::ACK_TIMEOUT {
             match (&request, &previous) {
                 (Some(request), LaunchState::Pending) => {
-                    let reason = "No helper confirmation. For TileFerry profiles, check the tileferry-run path in Steam Launch Options.";
+                    let reason = "No helper confirmation. Check the tileferry-run path in Steam Launch Options. The game may still be running.";
                     match request.cancel_if_pending(reason) {
                         Ok(true) => {
                             report(reason);
-                            return ControlFlow::Break;
+                            return finish(true);
                         }
                         Ok(false) => {}
                         Err(error) => {
                             report(&format!("{reason} ({error})"));
-                            return ControlFlow::Break;
+                            return finish(true);
                         }
                     }
                 }
                 (_, LaunchState::Confirmed) => {
-                    report(
-                        "Helper confirmed the request. Still waiting for the wrapper. See tileferry.log for details.",
-                    );
+                    report("Helper confirmed the request. Still waiting for the game command.")
                 }
-                (None, _) => return ControlFlow::Break,
+                (None, _) => return finish(false),
                 _ => {}
             }
         }
         if direct_at.is_some_and(|time| time.elapsed() >= Duration::from_secs(2)) {
-            return ControlFlow::Break;
+            return finish(false);
         }
         ControlFlow::Continue
     });
+}
+
+fn open_settings(parent: &adw::ApplicationWindow, state: Rc<RefCell<AppState>>) {
+    let (previous, config_error, available) = {
+        let state = state.borrow();
+        (
+            state.config.application,
+            state.config_error.clone(),
+            state.tray.available(),
+        )
+    };
+    let window = gtk::Window::builder()
+        .title("TileFerry Settings")
+        .transient_for(parent)
+        .modal(true)
+        .default_width(510)
+        .resizable(false)
+        .build();
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    root.set_margin_top(18);
+    root.set_margin_bottom(18);
+    root.set_margin_start(18);
+    root.set_margin_end(18);
+    root.append(&section_heading("Application behavior"));
+    let hide = check("Hide to tray when playing", previous.hide_on_launch);
+    hide.set_tooltip_text(Some(
+        "Hide only after the TileFerry helper starts the game command.",
+    ));
+    let restore = check(
+        "Restore window when the game exits",
+        previous.restore_on_exit,
+    );
+    restore.set_tooltip_text(Some(
+        "If disabled, the app stays in the tray after the last tracked game exits.",
+    ));
+    restore.set_sensitive(previous.hide_on_launch);
+    hide.connect_toggled({
+        let restore = restore.clone();
+        move |button| restore.set_sensitive(button.is_active())
+    });
+    let close = check("Close to tray", previous.close_to_tray);
+    close.set_tooltip_text(Some("Closing the window hides it while a tray host is available. Use Quit TileFerry in the tray menu to exit."));
+    let start = check("Start TileFerry in tray", previous.start_in_tray);
+    start.set_tooltip_text(Some(
+        "Hide on the next launch only if a tray host accepts the icon.",
+    ));
+    for control in [&hide, &restore, &close, &start] {
+        root.append(control);
+    }
+    let note = gtk::Label::builder().wrap(true).xalign(0.0).build();
+    note.add_css_class("dim-label");
+    note.set_text(if available {
+        "System tray available. Game exit tracking requires tileferry-run in Steam Launch Options."
+    } else {
+        "No system tray host detected. TileFerry will remain visible until a host is available."
+    });
+    root.append(&note);
+    root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    root.append(&section_heading("Steam integration"));
+    let silent = check("Launch Steam silently", previous.silent_steam);
+    silent.set_tooltip_text(Some(
+        "Pass -silent to Steam. An existing Steam window, login or update dialog may still appear.",
+    ));
+    root.append(&silent);
+    let error = gtk::Label::builder().wrap(true).xalign(0.0).build();
+    error.add_css_class("error");
+    if let Some(message) = &config_error {
+        error.set_text(message);
+    }
+    root.append(&error);
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
+    let cancel = gtk::Button::with_label("Cancel");
+    let save = gtk::Button::with_label("Save");
+    save.add_css_class("suggested-action");
+    save.set_sensitive(config_error.is_none());
+    cancel.connect_clicked({
+        let dialog = window.downgrade();
+        move |_| {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
+        }
+    });
+    save.connect_clicked({
+        let dialog = window.downgrade();
+        move |_| {
+            let settings = ApplicationSettings {
+                hide_on_launch: hide.is_active(),
+                restore_on_exit: restore.is_active(),
+                close_to_tray: close.is_active(),
+                silent_steam: silent.is_active(),
+                start_in_tray: start.is_active(),
+            };
+            match Config::update_application(previous, settings) {
+                Ok(config) => {
+                    let mut state = state.borrow_mut();
+                    state.tray.set_settings(settings);
+                    state.config = config;
+                    if let Some(dialog) = dialog.upgrade() {
+                        dialog.close();
+                    }
+                }
+                Err(message) => error.set_text(&message.to_string()),
+            }
+        }
+    });
+    buttons.append(&cancel);
+    buttons.append(&save);
+    root.append(&buttons);
+    window.set_child(Some(&root));
+    window.present();
 }
 
 fn open_config_window(
@@ -1197,7 +1411,11 @@ fn open_config_window(
                 &original_setups,
                 &setups.borrow(),
             ) {
-                Ok(updated) => state.borrow_mut().config = updated,
+                Ok(updated) => {
+                    let mut state = state.borrow_mut();
+                    state.tray.set_settings(updated.application);
+                    state.config = updated;
+                }
                 Err(error) => {
                     show_error(&format!("Cannot save config: {error}"));
                     return;

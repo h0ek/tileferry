@@ -68,11 +68,12 @@ pub fn scan_games() -> io::Result<Vec<SteamGame>> {
     Ok(games)
 }
 
-pub fn launch(appid: u32) -> io::Result<Receiver<io::Result<ExitStatus>>> {
-    let mut child = Command::new("steam")
-        .arg("-applaunch")
-        .arg(appid.to_string())
-        .spawn()?;
+pub fn launch(appid: u32, silent: bool) -> io::Result<Receiver<io::Result<ExitStatus>>> {
+    let mut command = Command::new("steam");
+    if silent {
+        command.arg("-silent");
+    }
+    let mut child = command.arg("-applaunch").arg(appid.to_string()).spawn()?;
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let _ = sender.send(child.wait());

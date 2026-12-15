@@ -709,10 +709,33 @@ fn validate_setups(setups: &NamedSetups) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApplicationSettings {
+    pub hide_on_launch: bool,
+    pub restore_on_exit: bool,
+    pub close_to_tray: bool,
+    pub silent_steam: bool,
+    pub start_in_tray: bool,
+}
+
+impl Default for ApplicationSettings {
+    fn default() -> Self {
+        Self {
+            hide_on_launch: false,
+            restore_on_exit: true,
+            close_to_tray: false,
+            silent_steam: true,
+            start_in_tray: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     schema_version: u32,
+    pub application: ApplicationSettings,
     pub games: BTreeMap<String, GameProfile>,
     setups: BTreeMap<String, NamedSetups>,
 }
@@ -721,6 +744,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             schema_version: CONFIG_SCHEMA,
+            application: ApplicationSettings::default(),
             games: BTreeMap::new(),
             setups: BTreeMap::new(),
         }
@@ -799,6 +823,53 @@ impl Config {
         if let Some((_, _, setups)) = snapshot {
             validate_setups(setups)?;
         }
+        Self::mutate_at(path, |config| {
+            if let Some((previous_profile, previous_setups, setups)) = snapshot {
+                if &config.profile_for(appid) != previous_profile
+                    || &config.setups_for(appid) != previous_setups
+                {
+                    return Err(io::Error::other(
+                        "This game's configuration changed elsewhere. Reopen TileFerry before saving.",
+                    ));
+                }
+                if setups.is_empty() {
+                    config.setups.remove(&appid.to_string());
+                } else {
+                    config.setups.insert(appid.to_string(), setups.clone());
+                }
+            }
+            config.set_profile(appid, profile);
+            Ok(())
+        })
+    }
+
+    pub fn update_application(
+        previous: ApplicationSettings,
+        settings: ApplicationSettings,
+    ) -> io::Result<Self> {
+        Self::update_application_at(&config_path()?, previous, settings)
+    }
+
+    fn update_application_at(
+        path: &Path,
+        previous: ApplicationSettings,
+        settings: ApplicationSettings,
+    ) -> io::Result<Self> {
+        Self::mutate_at(path, |config| {
+            if config.application != previous {
+                return Err(io::Error::other(
+                    "Application settings changed elsewhere. Reopen Settings.",
+                ));
+            }
+            config.application = settings;
+            Ok(())
+        })
+    }
+
+    fn mutate_at(
+        path: &Path,
+        change: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let parent = path
             .parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid config path"))?;
@@ -822,21 +893,7 @@ impl Config {
             Some(raw) => Self::parse(path, raw)?,
             None => Self::default(),
         };
-        if let Some((previous_profile, previous_setups, setups)) = snapshot {
-            if &config.profile_for(appid) != previous_profile
-                || &config.setups_for(appid) != previous_setups
-            {
-                return Err(io::Error::other(
-                    "This game's configuration changed elsewhere. Reopen TileFerry before saving.",
-                ));
-            }
-            if setups.is_empty() {
-                config.setups.remove(&appid.to_string());
-            } else {
-                config.setups.insert(appid.to_string(), setups.clone());
-            }
-        }
-        config.set_profile(appid, profile);
+        change(&mut config)?;
         let data = toml::to_string_pretty(&config)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if let Some(previous) = previous {
@@ -932,6 +989,52 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn application_settings_preserve_profiles_and_reject_stale_writes() {
+        let dir = test_dir();
+        let path = dir.join("config.toml");
+        let original = GameProfile::default();
+        let profile = GameProfile {
+            profile: ProfileMode::Gamescope,
+            ..original.clone()
+        };
+        let empty = NamedSetups::new();
+        let setups = NamedSetups::from([("Working".into(), profile.clone())]);
+        Config::update_game_at(
+            &path,
+            100,
+            profile.clone(),
+            Some((&original, &empty, &setups)),
+        )
+        .unwrap();
+        let defaults = ApplicationSettings::default();
+        let settings = ApplicationSettings {
+            hide_on_launch: true,
+            close_to_tray: true,
+            ..defaults
+        };
+        let updated = Config::update_application_at(&path, defaults, settings).unwrap();
+        assert_eq!(updated.application, settings);
+        assert_eq!(updated.profile_for(100), profile);
+        assert_eq!(updated.setups_for(100), setups);
+        assert!(Config::update_application_at(&path, defaults, defaults).is_err());
+        Config::update_profile_at(&path, 200, profile).unwrap();
+        assert_eq!(Config::load_from(&path).unwrap().application, settings);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_config_has_safe_application_defaults() {
+        let raw = format!("schema_version = {CONFIG_SCHEMA}\n");
+        let config = Config::parse(Path::new("config.toml"), &raw).unwrap();
+        assert_eq!(config.application, ApplicationSettings::default());
+        assert!(!config.application.hide_on_launch);
+        assert!(!config.application.close_to_tray);
+        assert!(!config.application.start_in_tray);
+        assert!(config.application.silent_steam);
+        assert!(config.application.restore_on_exit);
     }
 
     #[test]
