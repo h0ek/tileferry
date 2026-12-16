@@ -1,8 +1,10 @@
 mod about;
+mod launch_buttons;
 mod tray;
 
 use adw::prelude::*;
 use gtk::gdk;
+use launch_buttons::LaunchButtons;
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -56,6 +58,7 @@ struct AppState {
     config: Config,
     config_error: Option<String>,
     latest_launch: Rc<Cell<u64>>,
+    launch_buttons: Rc<LaunchButtons>,
     tray: Rc<tray::Tray>,
 }
 
@@ -121,6 +124,7 @@ fn build_ui(app: &adw::Application) {
         config,
         config_error,
         latest_launch: Rc::new(Cell::new(0)),
+        launch_buttons: Rc::new(LaunchButtons::default()),
         tray: tray.clone(),
     }));
 
@@ -318,6 +322,8 @@ fn render_games(
     status: &gtk::Label,
     state: Rc<RefCell<AppState>>,
 ) {
+    let launch_buttons = state.borrow().launch_buttons.clone();
+    launch_buttons.clear_buttons();
     while let Some(child) = list.first_child() {
         list.remove(&child);
     }
@@ -361,6 +367,8 @@ fn render_games(
         let configure = gtk::Button::with_label("Configure");
         let play = gtk::Button::with_label("Play");
         play.add_css_class("suggested-action");
+        play.set_size_request(128, -1);
+        launch_buttons.bind(game.appid, &play);
 
         {
             let parent = parent.clone();
@@ -389,6 +397,7 @@ fn render_games(
                     &state.latest_launch,
                     expect_helper,
                     state.tray.clone(),
+                    state.launch_buttons.clone(),
                 );
             });
         }
@@ -416,7 +425,11 @@ fn start_launch(
     latest: &Rc<Cell<u64>>,
     expect_helper: bool,
     tray: Rc<tray::Tray>,
+    launch_buttons: Rc<LaunchButtons>,
 ) {
+    if !launch_buttons.begin(appid) {
+        return;
+    }
     let serial = latest.get().wrapping_add(1);
     latest.set(serial);
     status.set_text(&format!("{name} · Preparing Steam launch…"));
@@ -424,19 +437,23 @@ fn start_launch(
     let latest = latest.clone();
     let name = name.to_owned();
     let settings = tray.settings();
-    let track_helper = expect_helper || settings.hide_on_launch;
+    let require_helper = expect_helper || settings.hide_on_launch;
     run_background(
         move || {
-            let request = track_helper
-                .then(compositor::active)
-                .flatten()
+            let request = match compositor::active()
                 .map(|session| LaunchRequest::write(appid, session))
                 .transpose()
-                .map_err(|error| {
+            {
+                Ok(request) => request,
+                Err(error) => {
                     let reason = format!("Cannot prepare Steam request: {error}");
                     diagnostics::log(appid, &reason);
-                    std::io::Error::other(reason)
-                })?;
+                    if require_helper || error.kind() == std::io::ErrorKind::AlreadyExists {
+                        return Err(std::io::Error::other(reason));
+                    }
+                    None
+                }
+            };
             let steam_result = steam::launch(appid, settings.silent_steam).map_err(|error| {
                 let reason = format!("Cannot run native Steam ({error})");
                 if let Some(request) = &request {
@@ -449,42 +466,41 @@ fn start_launch(
             diagnostics::log(appid, "Request sent to native Steam");
             Ok((request, steam_result))
         },
-        move |result| {
-            let Some(status) = status.upgrade() else {
-                return;
-            };
-            match result {
-                Ok((request, steam_result)) => {
-                    let detail = match &request {
-                        Some(request) => request
-                            .target
-                            .as_ref()
-                            .map(|target| format!(" · {}", describe_target(target)))
-                            .unwrap_or_default(),
-                        None if track_helper => {
-                            " · No supported compositor IPC; automatic tray hiding unavailable."
-                                .into()
-                        }
-                        None => String::new(),
-                    };
-                    if latest.get() == serial {
-                        status.set_text(&format!("{name} · Request sent to Steam{detail}"));
-                    }
-                    watch_launch(LaunchWatch {
-                        appid,
-                        serial,
-                        name,
-                        status: status.downgrade(),
-                        latest,
-                        request,
-                        steam_result,
-                        tray,
-                    });
+        move |result| match result {
+            Ok((request, steam_result)) => {
+                let detail = match &request {
+                    Some(request) => request
+                        .target
+                        .as_ref()
+                        .map(|target| format!(" · {}", describe_target(target)))
+                        .unwrap_or_default(),
+                    None => " · No helper request; game status unavailable.".into(),
+                };
+                if latest.get() == serial
+                    && let Some(status) = status.upgrade()
+                {
+                    status.set_text(&format!("{name} · Request sent to Steam{detail}"));
                 }
-                Err(error) if latest.get() == serial => {
-                    status.set_text(&format!("{name} · {error}"))
+                watch_launch(LaunchWatch {
+                    appid,
+                    serial,
+                    name,
+                    status,
+                    latest,
+                    request,
+                    steam_result,
+                    tray,
+                    launch_buttons,
+                    require_helper,
+                });
+            }
+            Err(error) => {
+                launch_buttons.finish(appid, Some(&error));
+                if latest.get() == serial
+                    && let Some(status) = status.upgrade()
+                {
+                    status.set_text(&format!("{name} · {error}"));
                 }
-                Err(_) => {}
             }
         },
     );
@@ -499,6 +515,8 @@ struct LaunchWatch {
     request: Option<LaunchRequest>,
     steam_result: Receiver<std::io::Result<std::process::ExitStatus>>,
     tray: Rc<tray::Tray>,
+    launch_buttons: Rc<LaunchButtons>,
+    require_helper: bool,
 }
 
 fn watch_launch(watch: LaunchWatch) {
@@ -512,10 +530,12 @@ fn watch_launch(watch: LaunchWatch) {
         request,
         steam_result,
         tray,
+        launch_buttons,
+        require_helper,
     } = watch;
     let started = Instant::now();
     let mut previous = LaunchState::Pending;
-    let mut direct_at = None;
+    let mut confirmed_at = None;
     glib::timeout_add_local(Duration::from_millis(300), move || {
         let report = |message: &str| {
             if latest.get() == serial
@@ -524,21 +544,27 @@ fn watch_launch(watch: LaunchWatch) {
                 status.set_text(&format!("{name} · {message}"));
             }
         };
-        let finish = |failed| {
-            tray.game_finished(serial, failed);
+        let finish = |error: Option<&str>| {
+            launch_buttons.finish(appid, error);
+            tray.game_finished(serial, error.is_some());
+            ControlFlow::Break
+        };
+        let fail = |reason: &str| {
+            diagnostics::log(appid, reason);
+            report(reason);
+            finish(Some(reason))
+        };
+        let untracked = |reason: &str| {
+            report(reason);
+            launch_buttons.untracked(appid, reason);
+            tray.game_finished(serial, false);
             ControlFlow::Break
         };
         let current = match request.as_ref().map(LaunchRequest::status).transpose() {
             Ok(Some(Some(state))) => state,
             Ok(None) => LaunchState::Pending,
-            Ok(Some(None)) => {
-                report("Launch request was replaced or removed");
-                return finish(true);
-            }
-            Err(error) => {
-                report(&format!("Cannot read helper status ({error})"));
-                return finish(true);
-            }
+            Ok(Some(None)) => return fail("Launch request was replaced or removed"),
+            Err(error) => return fail(&format!("Cannot read helper status ({error})")),
         };
 
         if let Ok(result) = steam_result.try_recv() {
@@ -553,72 +579,78 @@ fn watch_launch(watch: LaunchWatch) {
                 && current == LaunchState::Pending
             {
                 if let Some(request) = &request {
-                    if request.cancel_if_pending(&reason).unwrap_or(false) {
-                        report(&reason);
-                        return finish(true);
+                    match request.cancel_if_pending(&reason) {
+                        Ok(true) => {
+                            report(&reason);
+                            return finish(Some(&reason));
+                        }
+                        Ok(false) => {}
+                        Err(error) => return fail(&format!("{reason} ({error})")),
                     }
                 } else {
-                    diagnostics::log(appid, &reason);
-                    report(&reason);
-                    return finish(true);
+                    return fail(&reason);
                 }
-            }
-            if request.is_none() {
-                return finish(false);
             }
         }
 
         if current != previous {
             match &current {
                 LaunchState::Pending => {}
-                LaunchState::Confirmed => report("Helper confirmed the request"),
+                LaunchState::Confirmed => {
+                    confirmed_at = Some(Instant::now());
+                    report("Helper confirmed the request. Waiting for the game command…");
+                }
                 LaunchState::Passthrough => {
-                    report(
-                        "Older helper is passing through Steam’s game command; exit tracking unavailable",
+                    return untracked(
+                        "Older helper is passing through Steam’s game command; exit tracking unavailable.",
                     );
-                    direct_at = Some(Instant::now());
                 }
                 LaunchState::WrapperStarted => {
+                    launch_buttons.running(appid);
                     report("Helper confirmed and started the game command");
                     tray.game_started(serial, &name);
                 }
                 LaunchState::Finished => {
                     report("Game command exited successfully");
-                    return finish(false);
+                    return finish(None);
                 }
                 LaunchState::Failed(reason) => {
-                    report(&format!("Helper reported an error. {reason}"));
-                    return finish(true);
+                    return fail(&format!("Helper reported an error. {reason}"));
                 }
             }
             previous = current;
         }
 
-        if started.elapsed() >= runner::ACK_TIMEOUT {
-            match (&request, &previous) {
-                (Some(request), LaunchState::Pending) => {
-                    let reason = "No helper confirmation. Check the tileferry-run path in Steam Launch Options. The game may still be running.";
-                    match request.cancel_if_pending(reason) {
-                        Ok(true) => {
-                            report(reason);
-                            return finish(true);
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            report(&format!("{reason} ({error})"));
-                            return finish(true);
-                        }
+        if request.is_none() && started.elapsed() >= Duration::from_secs(10) {
+            return untracked(
+                "Steam launch requested. Game status unavailable without the helper; check Steam before launching again.",
+            );
+        }
+
+        if started.elapsed() >= runner::ACK_TIMEOUT
+            && previous == LaunchState::Pending
+            && let Some(request) = &request
+        {
+            let reason = "No helper confirmation. Check the tileferry-run path in Steam Launch Options. The game may still be running.";
+            match request.cancel_if_pending(reason) {
+                Ok(true) => {
+                    if require_helper {
+                        report(reason);
+                        return finish(Some(reason));
                     }
+                    return untracked(reason);
                 }
-                (_, LaunchState::Confirmed) => {
-                    report("Helper confirmed the request. Still waiting for the game command.")
-                }
-                (None, _) => return finish(false),
-                _ => {}
+                Ok(false) => {}
+                Err(error) => return fail(&format!("{reason} ({error})")),
             }
         }
-        if direct_at.is_some_and(|time| time.elapsed() >= Duration::from_secs(2)) {
-            return finish(false);
+
+        if previous == LaunchState::Confirmed
+            && confirmed_at.is_some_and(|time| time.elapsed() >= runner::ACK_TIMEOUT)
+        {
+            return fail(
+                "Helper confirmed the request but game startup timed out. Check Steam before retrying; the helper may still be running.",
+            );
         }
         ControlFlow::Continue
     });

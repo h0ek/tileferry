@@ -63,6 +63,15 @@ still work. Remove those entries before uninstalling with `--remove-helper`.
    captured for the launch. It places the wrapper window on that workspace when
    it can still find the workspace and identify the window by its PID.
 
+The Play button shows **Launching…** while waiting for Steam and the helper,
+then **Running** once the helper starts the game command. It becomes available
+again when the tracked command exits, or shows **Retry** after a launch error.
+Each game has its own status, including after searching, refreshing or hiding
+the window to the tray. Use the helper in Steam Launch Options even for the
+Steam default profile if you want full status tracking. Helper confirmation
+can take up to two minutes. Without confirmation, the game may still be running
+in Steam; TileFerry cannot track its lifetime. Check Steam before launching it again.
+
 The game configuration is organized into **Display**, **Performance**,
 **Window & input**, **Steam**, **Setups** and **Diagnostics** tabs.
 

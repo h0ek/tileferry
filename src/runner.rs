@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const ACK_TIMEOUT: Duration = Duration::from_secs(30);
+pub const ACK_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LaunchRequest {
@@ -673,6 +673,14 @@ mod tests {
             helper: None,
         };
         assert!(valid_request(&request, 1, &session("/sway.sock", 1)));
+        assert!(!valid_request(
+            &LaunchRequest {
+                created_at: now_secs().saturating_sub(ACK_TIMEOUT.as_secs()),
+                ..request.clone()
+            },
+            1,
+            &session("/sway.sock", 1)
+        ));
         assert!(!valid_request(&request, 1, &session("/sway-other.sock", 2)));
         assert!(!valid_request(&request, 2, &session("/sway.sock", 1)));
         assert!(!valid_request(
