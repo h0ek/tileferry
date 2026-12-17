@@ -271,6 +271,8 @@ pub fn environment_report() -> String {
         "gamemoderun",
         "mangohud",
         "mangoapp",
+        "wl-paste",
+        "xclip",
     ] {
         lines.push(format!(
             "{name}: {}",

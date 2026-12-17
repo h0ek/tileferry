@@ -924,6 +924,7 @@ fn open_config_window(
         current.force_windows_fullscreen,
     );
     let grab = check("Force cursor grab", current.force_grab_cursor);
+    let clipboard_sync = check("Clipboard synchronization", current.clipboard_sync);
     let fps = number_entry("Gamescope default", current.fps_limit);
     performance_options.append(&setting_row(
         "Nested refresh (Hz)",
@@ -963,6 +964,7 @@ fn open_config_window(
         "Forces game windows inside Gamescope to match the virtual display.",
     ));
     advanced_options.append(&toggle_row(&grab, "Always use relative mouse mode. Some games or backends may hide the cursor when this is enabled."));
+    advanced_options.append(&toggle_row(&clipboard_sync, "Share host Wayland clipboard text with this game while Gamescope runs. Requires wl-paste, xclip and the TileFerry helper. Copied passwords, tokens and other private text may become readable by the game. TileFerry never logs or saves clipboard contents."));
     let cursor_delay = number_entry("Gamescope default", current.cursor_hide_delay);
     advanced_options.append(&setting_row(
         "Cursor hide delay (ms)",
@@ -1041,7 +1043,7 @@ fn open_config_window(
     steam_page.append(&section_heading("Standalone Steam command"));
     let standalone_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
     standalone_box.append(&hint(
-        "Preview the current settings as a fixed Steam Launch Options line. To use it, replace the helper line and launch from Steam. TileFerry’s automatic workspace placement, compositor fullscreen and launch diagnostics require the helper.",
+        "Preview the current settings as a fixed Steam Launch Options line. To use it, replace the helper line and launch from Steam. TileFerry’s automatic workspace placement, compositor fullscreen, clipboard synchronization and launch diagnostics require the helper.",
     ));
     let preview_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let preview = gtk::Button::with_label("Preview resolved command");
@@ -1179,6 +1181,7 @@ fn open_config_window(
         let output_height = output_height.clone();
         let fullscreen = fullscreen.clone();
         let grab = grab.clone();
+        let clipboard_sync = clipboard_sync.clone();
         let cursor_delay = cursor_delay.clone();
         let window_mode = window_mode.clone();
         let scaler = scaler.clone();
@@ -1203,6 +1206,7 @@ fn open_config_window(
             set_number(&output_height, saved.output_height);
             fullscreen.set_active(saved.force_windows_fullscreen);
             grab.set_active(saved.force_grab_cursor);
+            clipboard_sync.set_active(saved.clipboard_sync);
             set_number(&cursor_delay, saved.cursor_hide_delay);
             window_mode.set_selected(
                 WindowMode::ALL
@@ -1255,6 +1259,7 @@ fn open_config_window(
             output_height: optional_number(&output_height, "Output height")?,
             force_windows_fullscreen: fullscreen.is_active(),
             force_grab_cursor: grab.is_active(),
+            clipboard_sync: clipboard_sync.is_active(),
             cursor_hide_delay: optional_number(&cursor_delay, "Cursor hide delay")?,
             window_mode: WindowMode::ALL[window_mode.selected() as usize],
             scaling_mode: ScalingMode::ALL[scaler.selected() as usize],

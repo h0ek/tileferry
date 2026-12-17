@@ -2,7 +2,7 @@ use crate::compositor::{self, Session, Target};
 use crate::config::{
     Config, GameProfile, WindowMode, atomic_write, cache_dir, parse_custom_template,
 };
-use crate::{diagnostics, gamescope};
+use crate::{clipboard, diagnostics, gamescope};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -61,7 +61,7 @@ impl ProcessIdentity {
     }
 }
 
-fn process_start_ticks(pid: u32) -> Option<u64> {
+pub(crate) fn process_start_ticks(pid: u32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, fields) = stat.rsplit_once(") ")?;
     let mut fields = fields.split_whitespace();
@@ -362,7 +362,22 @@ fn launch(
             }
         }
     }
-    let mut command = profile_command(&profile, original, || {
+    let clipboard = if profile.profile.uses_gamescope() && profile.clipboard_sync {
+        match clipboard::Prepared::new() {
+            Ok(clipboard) => Some(clipboard),
+            Err(error) => {
+                diagnostics::log(
+                    appid,
+                    &format!("Clipboard synchronization unavailable: {error}"),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let ready_path = clipboard.as_ref().map(clipboard::Prepared::path);
+    let mut command = profile_command_with_ready(&profile, original, ready_path, || {
         if let Some(captured) = &target {
             return Ok(captured.size);
         }
@@ -376,6 +391,18 @@ fn launch(
         );
         Ok(focused.size)
     })?;
+    let clipboard = clipboard.filter(|bridge| {
+        let supported = command
+            .get_args()
+            .any(|arg| arg == bridge.path().as_os_str());
+        if !supported {
+            diagnostics::log(
+                appid,
+                "Clipboard synchronization requires Gamescope --ready-fd support",
+            );
+        }
+        supported
+    });
     let wrapper = profile.profile.label();
     diagnostics::record_command(appid, &command);
     let capture = if profile.profile.uses_gamescope() && profile.capture_output {
@@ -395,6 +422,19 @@ fn launch(
     let mut child = command
         .spawn()
         .map_err(|error| io::Error::other(format!("Cannot execute {wrapper}: {error}")))?;
+    let clipboard_session =
+        clipboard
+            .as_ref()
+            .and_then(|bridge| match bridge.start(appid, child.id()) {
+                Ok(session) => Some(session),
+                Err(error) => {
+                    diagnostics::log(
+                        appid,
+                        &format!("Clipboard synchronization unavailable: {error}"),
+                    );
+                    None
+                }
+            });
     let capture_threads = capture
         .map(|capture| capture.start(&mut child))
         .unwrap_or_default();
@@ -434,6 +474,8 @@ fn launch(
         child.wait()?
     };
 
+    drop(clipboard_session);
+    drop(clipboard);
     let deadline = Instant::now() + Duration::from_millis(250);
     for worker in capture_threads {
         while !worker.is_finished() && Instant::now() < deadline {
@@ -509,6 +551,15 @@ fn profile_command(
     original: Vec<OsString>,
     monitor: impl FnOnce() -> io::Result<Option<(u32, u32)>>,
 ) -> io::Result<Command> {
+    profile_command_with_ready(profile, original, None, monitor)
+}
+
+fn profile_command_with_ready(
+    profile: &GameProfile,
+    original: Vec<OsString>,
+    ready_path: Option<&Path>,
+    monitor: impl FnOnce() -> io::Result<Option<(u32, u32)>>,
+) -> io::Result<Command> {
     profile.validate()?;
 
     let monitor_size = if profile.requires_monitor() {
@@ -523,6 +574,7 @@ fn profile_command(
             original,
             sizes.game.unwrap(),
             sizes.output.unwrap(),
+            ready_path,
         )
     } else if profile.passes_through() {
         original_command(&original)

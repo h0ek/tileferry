@@ -8,6 +8,10 @@ fn main() -> ExitCode {
         println!("tileferry-run {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    if args.first().is_some_and(|arg| arg == "--clipboard-event") {
+        tileferry::clipboard::handle_event(&args[1..]);
+        return ExitCode::SUCCESS;
+    }
     let original = strip_separator(args);
     if original.is_empty() {
         eprintln!("tileferry-run: missing command after --");

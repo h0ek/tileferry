@@ -18,7 +18,8 @@ Steam handles the game launch and Proton.
   updater also uses GNU `timeout`.
 - Gamescope profiles require Gamescope, GNU `timeout` and a working Vulkan
   driver. The overlay needs `mangoapp` from MangoHud. GameMode needs
-  `gamemoderun`. Enable only the options your Gamescope build supports.
+  `gamemoderun`. Optional clipboard synchronization requires `wl-clipboard`
+  (`wl-paste`) and `xclip`. Enable only the options your Gamescope build supports.
 - Building from source needs Rust and Cargo 1.92+, a C linker, pkg-config,
   and the GTK 4 and libadwaita development packages. On Fedora these include
   `gtk4-devel` and `libadwaita-devel`.
@@ -101,7 +102,7 @@ This mode needs the Steam helper.
 Use **Standalone Steam command** in the Steam tab to preview and copy a fixed Launch Options
 line based on the current form and monitor. To use it, replace the helper line
 and start from Steam. The fixed line has no automatic workspace placement,
-compositor fullscreen or TileFerry launch diagnostics.
+compositor fullscreen, clipboard synchronization or TileFerry launch diagnostics.
 
 In **Diagnostics**, **Launch without Gamescope** lets you test a game
 with Steam's original arguments while keeping its Gamescope settings. You can
@@ -109,6 +110,25 @@ view the last command, per-game log and environment report, including monitor
 scales and physical sizes. Optional wrapper output capture retains a rolling
 fragment of up to 128 KiB per stream for each game in the private TileFerry
 state directory. Review commands and logs before sharing.
+
+### Clipboard synchronization
+
+In **Window & input**, enable **Clipboard synchronization** for a Gamescope
+profile to forward host Wayland clipboard text to that game's Xwayland display.
+The option is disabled by default, is saved in named setups, needs the
+TileFerry helper and Gamescope readiness notification support, and is ignored
+when bypassing Gamescope. Install `wl-clipboard` and `xclip` (on Fedora:
+`sudo dnf install wl-clipboard xclip`). If synchronization is unavailable,
+the game can still launch normally. Check the launch log for status.
+
+The bridge runs while Gamescope is alive, uses its reported Xwayland display,
+and never writes clipboard contents to files or logs. It forwards UTF-8 text
+up to 1 MiB, skips data marked sensitive, and avoids rewriting an identical
+nested selection. It does not forward images or the primary selection.
+**Enable only for trusted games:** copied passwords, tokens and other private
+text may still be exposed, since applications do not always mark sensitive
+clipboard data. TileFerry does not intentionally write to the host clipboard;
+Gamescope's own clipboard behavior depends on its backend and version.
 
 ## Application settings
 

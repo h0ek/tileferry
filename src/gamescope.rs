@@ -1,6 +1,7 @@
 use crate::config::{GameProfile, ProfileMode, WindowMode, parse_extra_gamescope_args};
 use std::ffi::OsString;
 use std::io;
+use std::path::Path;
 use std::process::Command;
 
 pub(crate) fn command(
@@ -8,6 +9,7 @@ pub(crate) fn command(
     mut original: Vec<OsString>,
     (width, height): (u32, u32),
     (output_width, output_height): (u32, u32),
+    ready_path: Option<&Path>,
 ) -> io::Result<Command> {
     for (binary, detail) in [
         ("gamescope", "Gamescope profiles require gamescope on PATH"),
@@ -191,6 +193,11 @@ pub(crate) fn command(
         ]);
     }
 
+    if let Some(path) = ready_path
+        && let Ok(flag) = require(&["--ready-fd", "-R"])
+    {
+        command.arg(flag).arg(path);
+    }
     command.arg("--").args(original);
     Ok(command)
 }

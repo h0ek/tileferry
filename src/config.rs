@@ -231,6 +231,7 @@ pub struct GameProfile {
     pub output_height: Option<u32>,
     pub force_windows_fullscreen: bool,
     pub force_grab_cursor: bool,
+    pub clipboard_sync: bool,
     pub cursor_hide_delay: Option<u32>,
     pub window_mode: WindowMode,
     pub scaling_mode: ScalingMode,
@@ -261,6 +262,7 @@ impl Default for GameProfile {
             output_height: None,
             force_windows_fullscreen: true,
             force_grab_cursor: false,
+            clipboard_sync: false,
             cursor_hide_delay: None,
             window_mode: WindowMode::Fullscreen,
             scaling_mode: ScalingMode::Auto,
@@ -365,6 +367,11 @@ impl GameProfile {
                     "Force cursor grab",
                     self.force_grab_cursor,
                     defaults.force_grab_cursor,
+                ),
+                (
+                    "Clipboard synchronization",
+                    self.clipboard_sync,
+                    defaults.clipboard_sync,
                 ),
                 ("GameMode", self.gamemode, defaults.gamemode),
                 ("MangoHud overlay", self.mangoapp, defaults.mangoapp),
@@ -1046,6 +1053,7 @@ mod tests {
             profile: ProfileMode::Gamescope,
             window_mode: WindowMode::CompositorFullscreen,
             force_grab_cursor: true,
+            clipboard_sync: true,
             ..GameProfile::default()
         };
         let empty = NamedSetups::new();
@@ -1300,6 +1308,7 @@ height = 1080
         assert_eq!(profile.window_mode, WindowMode::Fullscreen);
         assert_eq!(profile.adaptive_percent, 75);
         assert!(!profile.capture_output);
+        assert!(!profile.clipboard_sync);
         assert!(profile.extra_gamescope_args.is_empty());
     }
 }
